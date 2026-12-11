@@ -69,22 +69,25 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
   // raciocínio e tentar de novo resolve na maioria dos casos.
   const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(llm.model || '');
   let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
+  // parâmetros a partir da 3ª tentativa costuma destravar.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const vary = attempt >= 3;
     const data = await postJson(
       url,
       { Authorization: `Bearer ${llm.apiKey}` },
       {
         model: llm.model,
         messages: [{ role: 'system', content: system }, ...messages],
-        temperature: 0.2,
+        temperature: vary ? 0.5 : 0.2,
         max_tokens: maxTokens,
-        ...(isReasoningModel ? { reasoning_effort: 'low' } : {}),
+        ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
       },
     );
     const content = data?.choices?.[0]?.message?.content;
     if (typeof content === 'string' && content.trim()) return content;
     lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
-    if (attempt < 3) await sleep(2000 * attempt);
+    if (attempt < 5) await sleep(3000 * attempt);
   }
   throw lastError;
 }
