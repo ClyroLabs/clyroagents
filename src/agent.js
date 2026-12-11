@@ -1,0 +1,105 @@
+// Loop de um agente: LLM ↔ ferramentas, até a ação `finish` ou o limite de passos.
+// O agente responde SEMPRE com um único objeto JSON por mensagem.
+//
+// Ações:
+//   {"action":"list_files","path":"."} | {"action":"read_file","path":"..."} |
+//   {"action":"write_file","path":"...","content":"..."} |
+//   {"action":"edit_file","path":"...","old_text":"...","new_text":"..."} |
+//   {"action":"exec","command":"..."} | {"action":"git","args":["status"]} |
+//   {"action":"finish","result":{...}}
+
+import { chat } from './llm.js';
+import { createTools } from './tools.js';
+
+export const TOOL_INSTRUCTIONS = `
+Você usa ferramentas respondendo APENAS com um objeto JSON por mensagem, sem texto fora do JSON.
+Formato das ações (uma por mensagem):
+  {"action":"list_files","path":"."}
+  {"action":"read_file","path":"caminho/relativo/do/arquivo"}
+  {"action":"write_file","path":"caminho/relativo/do/arquivo","content":"conteúdo completo"}
+  {"action":"edit_file","path":"caminho/relativo/do/arquivo","old_text":"trecho exato","new_text":"novo trecho"}
+  {"action":"exec","command":"comando de shell dentro do repositório"}
+  {"action":"git","args":["status"]}
+  {"action":"finish","result":{...resultado final em JSON...}}
+Regras de uso:
+- Todos os caminhos são relativos à raiz do repositório. Nunca use caminhos absolutos.
+- Leia os arquivos relevantes antes de mudar qualquer coisa.
+- Nunca tente ler, listar ou escrever arquivos .env / .env.local, nem relatórios trivy_report*.txt — eles são bloqueados.
+- Nunca escreva valores de segredos, chaves ou senhas em nenhum arquivo.
+- Para concluir, use SEMPRE a ação finish com o resultado em JSON no formato pedido.
+`.trim();
+
+// Extrai o primeiro objeto JSON de um texto (tolera cercas ```json e texto ao redor).
+export function parseAction(text) {
+  if (typeof text !== 'string') return null;
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  const candidate = fenced ? fenced[1] : text;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+function compactTranscript(transcript, maxChars = 100000) {
+  const total = transcript.reduce((sum, m) => sum + m.content.length, 0);
+  if (total <= maxChars) return transcript;
+  // Mantém a primeira mensagem (a missão) e as 6 trocas mais recentes.
+  const first = transcript[0];
+  const rest = transcript.slice(1);
+  const keep = rest.slice(-12);
+  return [first, { role: 'user', content: '[histórico antigo resumido pelo sistema para economizar contexto]' }, ...keep];
+}
+
+export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {} }) {
+  const tools = createTools(workdir);
+  const systemPrompt = `${system}\n\n${TOOL_INSTRUCTIONS}`;
+  let transcript = [{ role: 'user', content: user }];
+
+  for (let step = 1; step <= maxSteps; step += 1) {
+    const text = await chat(llm, {
+      system: systemPrompt,
+      messages: compactTranscript(transcript),
+    });
+    const action = parseAction(text);
+    if (!action || typeof action.action !== 'string') {
+      transcript.push({ role: 'assistant', content: text });
+      transcript.push({
+        role: 'user',
+        content: 'Sua resposta não veio como um objeto JSON válido. Responda APENAS com um objeto JSON de ação.',
+      });
+      continue;
+    }
+    if (action.action === 'finish') {
+      return { result: action.result ?? {}, steps: step, finished: true };
+    }
+    const tool = tools[action.action];
+    if (!tool) {
+      transcript.push({ role: 'assistant', content: text });
+      transcript.push({
+        role: 'user',
+        content: `Ação desconhecida: ${action.action}. Ações válidas: list_files, read_file, write_file, edit_file, exec, git, finish.`,
+      });
+      continue;
+    }
+    onStep({ role, step, action: action.action, args: action });
+    const outcome = await tool(action).catch((err) => ({ ok: false, error: String(err?.message || err) }));
+    transcript.push({ role: 'assistant', content: text });
+    transcript.push({
+      role: 'user',
+      content: outcome.ok
+        ? `Resultado de ${action.action}:\n${outcome.output || '(sem saída)'}`
+        : `ERRO em ${action.action}: ${outcome.error}\nCorrija e tente de outra forma, ou conclua com finish informando o bloqueio.`,
+    });
+  }
+
+  return {
+    result: null,
+    steps: maxSteps,
+    finished: false,
+    error: `Limite de ${maxSteps} passos atingido sem concluir (ação finish não recebida).`,
+  };
+}

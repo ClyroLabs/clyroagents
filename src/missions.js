@@ -1,0 +1,169 @@
+// Missões: armazenamento, clone do repositório, fila (uma missão por vez) e
+// execução do time. Commits locais com mensagens claras após cada trilha.
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { validateRepoUrl } from './guardrails.js';
+import { runTeam } from './team.js';
+import { createTools } from './tools.js';
+
+function runExecFile(file, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: 300000, maxBuffer: 10 * 1024 * 1024, ...options }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`${err.message}\n${stderr || ''}`.trim()));
+      else resolve(stdout || '');
+    });
+  });
+}
+
+async function gitIn(workdir, args, env = {}) {
+  return runExecFile('git', args, { cwd: workdir, env: { ...process.env, ...env } });
+}
+
+export class MissionStore {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.file = path.join(dataDir, 'missions.json');
+    this.missions = new Map();
+  }
+
+  async load() {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    try {
+      const raw = await fs.readFile(this.file, 'utf8');
+      for (const m of JSON.parse(raw)) this.missions.set(m.id, m);
+    } catch {
+      // Sem arquivo ainda: começa vazio.
+    }
+  }
+
+  async save() {
+    const tmp = `${this.file}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify([...this.missions.values()], null, 2), 'utf8');
+    await fs.rename(tmp, this.file);
+  }
+
+  create({ mission, repo_url, branch }) {
+    const id = randomUUID();
+    const record = {
+      id,
+      mission,
+      repo_url,
+      branch: branch || null,
+      status: 'queued',
+      phase: null,
+      workdir: path.join(this.dataDir, 'work', id),
+      createdAt: new Date().toISOString(),
+      startedAt: null,
+      finishedAt: null,
+      report: null,
+      error: null,
+    };
+    this.missions.set(id, record);
+    return record;
+  }
+
+  get(id) {
+    return this.missions.get(id) || null;
+  }
+
+  list() {
+    return [...this.missions.values()].map((m) => ({
+      id: m.id,
+      mission: m.mission,
+      repo_url: m.repo_url,
+      branch: m.branch,
+      status: m.status,
+      phase: m.phase,
+      createdAt: m.createdAt,
+      startedAt: m.startedAt,
+      finishedAt: m.finishedAt,
+    }));
+  }
+
+  async update(id, patch) {
+    const record = this.missions.get(id);
+    if (!record) return null;
+    Object.assign(record, patch);
+    await this.save();
+    return record;
+  }
+}
+
+async function cloneRepo(record, { allowLocalRepos }) {
+  if (!validateRepoUrl(record.repo_url, { allowLocal: allowLocalRepos })) {
+    throw new Error(`URL de repositório inválida: ${record.repo_url}`);
+  }
+  await fs.mkdir(path.dirname(record.workdir), { recursive: true });
+  const args = ['clone', '--depth', '1'];
+  if (record.branch) args.push('--branch', record.branch);
+  args.push(record.repo_url, record.workdir);
+  await runExecFile('git', args, {});
+}
+
+export async function commitIfChanged(workdir, message, { gitUserName, gitUserEmail }) {
+  const status = await gitIn(workdir, ['status', '--porcelain']).catch(() => '');
+  if (!status.trim()) return null;
+  await gitIn(workdir, ['add', '-A']);
+  const env = { GIT_AUTHOR_NAME: gitUserName, GIT_AUTHOR_EMAIL: gitUserEmail, GIT_COMMITTER_NAME: gitUserName, GIT_COMMITTER_EMAIL: gitUserEmail };
+  await gitIn(workdir, ['commit', '-m', message], env);
+  const hash = (await gitIn(workdir, ['rev-parse', '--short', 'HEAD'])).trim();
+  return hash;
+}
+
+export async function diffText(workdir) {
+  const tools = createTools(workdir);
+  const res = await tools.git({ args: ['diff', 'HEAD', '--stat'] });
+  const head = res.ok ? res.output : '';
+  const resFull = await tools.git({ args: ['diff', 'HEAD'] });
+  return `${head}\n${resFull.ok ? resFull.output : ''}`.slice(0, 200000);
+}
+
+// Fila simples: uma missão por vez (o plano gratuito do Render não aguenta
+// várias missões com 3 agentes em paralelo ao mesmo tempo).
+let queue = Promise.resolve();
+
+export function enqueueMission(store, config, id) {
+  queue = queue.then(() => executeMission(store, config, id)).catch(() => {});
+  return queue;
+}
+
+async function executeMission(store, config, id) {
+  const record = store.get(id);
+  if (!record) return;
+  const startedAt = new Date().toISOString();
+  await store.update(id, { status: 'running', startedAt, phase: 'clone' });
+
+  try {
+    await cloneRepo(record, { allowLocalRepos: config.allowLocalRepos });
+  } catch (err) {
+    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: `Falha ao clonar o repositório: ${err.message}` });
+    return;
+  }
+
+  const report = await runTeam({
+    llm: config.llm,
+    mission: record.mission,
+    workdir: record.workdir,
+    maxSteps: config.maxAgentSteps,
+    rules: config.rulesOverride || undefined,
+    commitChanges: (message) => commitIfChanged(record.workdir, message, config),
+    onPhase: (phase) => {
+      store.update(id, { phase }).catch(() => {});
+    },
+  }).catch((err) => ({ status: 'failed', error: err.message }));
+
+  if (report.status === 'failed') {
+    await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
+    return;
+  }
+
+  await store.update(id, {
+    status: report.status,
+    phase: 'report',
+    finishedAt: new Date().toISOString(),
+    report,
+  });
+}
