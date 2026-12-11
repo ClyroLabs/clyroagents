@@ -31,14 +31,23 @@ await store.load();
 
 const MAX_BODY_BYTES = 100 * 1024;
 
+// CORS: o painel do time (hospedado no Vercel) chama esta API do navegador.
+// Sem estes headers o navegador bloqueia as chamadas. A chave TEAM_API_KEY
+// continua sendo a proteção da API — CORS apenas libera a origem.
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+};
+
 function sendJson(res, status, body) {
   const data = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS });
   res.end(data);
 }
 
 function sendText(res, status, body, contentType = 'text/plain; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': contentType });
+  res.writeHead(status, { 'Content-Type': contentType, ...CORS_HEADERS });
   res.end(body);
 }
 
@@ -75,6 +84,10 @@ function publicMission(record) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      return res.end();
+    }
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const parts = url.pathname.split('/').filter(Boolean);
 
