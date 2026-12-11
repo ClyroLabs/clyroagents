@@ -68,6 +68,11 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
   // (quirk conhecido de parsing no lado do provedor). Reduzir o esforço de
   // raciocínio e tentar de novo resolve na maioria dos casos.
   const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(llm.model || '');
+  // Modelo de raciocínio gasta tokens pensando antes de responder; com teto
+  // baixo (4096) o raciocínio consome tudo e o conteúdo final vem vazio
+  // (finish_reason=length) — foi o que derrubou a fase do revisor, cujo
+  // prompt é o maior. Dar folga de saída para esses modelos.
+  const effectiveMaxTokens = isReasoningModel ? Math.max(maxTokens, 8192) : maxTokens;
   let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
   // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
   // parâmetros a partir da 3ª tentativa costuma destravar.
@@ -80,13 +85,17 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
         model: llm.model,
         messages: [{ role: 'system', content: system }, ...messages],
         temperature: vary ? 0.5 : 0.2,
-        max_tokens: maxTokens,
+        max_tokens: effectiveMaxTokens,
         ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
       },
     );
-    const content = data?.choices?.[0]?.message?.content;
+    const choice = data?.choices?.[0];
+    const content = choice?.message?.content;
     if (typeof content === 'string' && content.trim()) return content;
-    lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
+    const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+    lastError = new Error(
+      `Resposta do LLM sem conteúdo de texto (chat/completions, finish_reason=${choice?.finish_reason || '?'}, reasoning=${hasReasoning ? 'sim' : 'não'}).`,
+    );
     if (attempt < 5) await sleep(3000 * attempt);
   }
   throw lastError;
