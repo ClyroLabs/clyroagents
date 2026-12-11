@@ -118,6 +118,15 @@ export function resolveLlmConfig(env = process.env) {
   );
 }
 
+function parseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export function loadConfig(env = process.env) {
   const llm = resolveLlmConfig(env);
   return {
@@ -142,5 +151,17 @@ export function loadConfig(env = process.env) {
     // Permite trocar as regras do time por variável de ambiente; sem ela, valem
     // as regras originais definidas pelo Bruno (ver team.js DEFAULT_RULES).
     rulesOverride: env.TEAM_RULES || '',
+    // Publicação após aprovação no painel (ver src/publish.js e o README).
+    // Sem GIT_PUSH_TOKEN não há push; sem VERCEL_TOKEN o push acontece e
+    // o deploy é pulado com o motivo registrado na missão.
+    publish: {
+      gitPushToken: env.GIT_PUSH_TOKEN || '',
+      vercelToken: env.VERCEL_TOKEN || '',
+      vercelTeamId: env.VERCEL_TEAM_ID || '',
+      // Mapa opcional repositório → projeto Vercel, em JSON:
+      // VERCEL_PROJECTS={"ClyroLabs/clyromed":"clyromed"}
+      // Sem mapa, o projeto tem o mesmo nome do repositório.
+      vercelProjects: parseJsonObject(env.VERCEL_PROJECTS),
+    },
   };
 }

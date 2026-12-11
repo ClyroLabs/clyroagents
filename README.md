@@ -1,8 +1,9 @@
 # Time Agêntico da Clyro — serviço standalone (Render)
 
-O time agêntico da Clyro Labs como um serviço HTTP em Node.js, para usar o time em outros projetos.
+O time agêntico da Clyro Labs como um serviço HTTP em Node.js, para o Bruno
+usar o time em outros projetos, fora do Muse.
 
-É o **mesmo time** do roteiro `time-agentico-clyro` de outros ambientes: Arquiteto →
+É o **mesmo time** do roteiro `time-agentico-clyro` do Muse: Arquiteto →
 3 engenheiros em paralelo → Revisor/QA (com uma rodada de reparo) →
 relatório final em pt-BR. Mesmos papéis, mesmas regras, mesmos contratos
 JSON de saída.
@@ -147,9 +148,46 @@ Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
 
 ### Extras (leitura do trabalho)
 
-- `GET /missions/:id/diff` — `git diff` do trabalho (texto).
+- `GET /missions/:id/diff` — `git diff` do trabalho contra o commit de
+  onde a missão partiu (inclui o que já foi commitado localmente).
+- `POST /missions/:id/approve` — aprovação do Bruno: publica o trabalho
+  (push no GitHub + deploy de produção no Vercel, automáticos).
 - `GET /missions/:id/file?path=src/login.js` — conteúdo de um arquivo do
   trabalho (respeita os guardrails).
+
+## Publicação automática (após aprovação)
+
+Decisão do Bruno em 11/12/2026: aprovado o trabalho no painel, o push
+para o GitHub e o deploy no Vercel são automáticos — nada de aplicar
+diff na mão. Os agentes continuam proibidos de push/deploy; quem
+publica é o serviço, só no clique de aprovação de uma missão concluída.
+
+1. **GitHub** — `POST /missions/:id/approve` faz push dos commits da
+   missão para a branch de onde ela partiu (ex.: `main`). Se a branch
+   avançou, os commits são reaplicados por cima (rebase); conflito gera
+   erro claro e nada é forçado.
+2. **Vercel** — logo após o push, cria um deploy de **produção** do
+   projeto correspondente a partir daquele commit. O projeto tem o
+   mesmo nome do repositório, salvo mapa em `VERCEL_PROJECTS`.
+3. O resultado (link do commit, deploy ou motivo de não ter deployado)
+   fica registrado na missão e aparece no painel. Aprovar de novo não
+   repete push/deploy.
+
+Configuração única (variáveis no Render, nunca no chat nem no código):
+
+- `GIT_PUSH_TOKEN` — token fine-grained do GitHub (Settings →
+  Developer settings → Personal access tokens → Fine-grained), acesso
+  só aos repositórios da ClyroLabs, permissão **Contents: Read and
+  write**.
+- `VERCEL_TOKEN` — token da Vercel (Account Settings → Tokens), com
+  escopo do time da Clyro.
+- `VERCEL_TEAM_ID` — ID do time na Vercel (`team_...`).
+- `VERCEL_PROJECTS` (opcional) — JSON repositório → projeto, ex.:
+  `{"ClyroLabs/clyromed":"clyromed"}`.
+
+Sem `GIT_PUSH_TOKEN`, aprovar devolve erro explicando o que falta. Sem
+`VERCEL_TOKEN`, o push acontece e o deploy é pulado com o motivo
+registrado.
 
 ## Variáveis de ambiente
 
@@ -170,6 +208,10 @@ Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
 | `GIT_USER_NAME` / `GIT_USER_EMAIL` | não | `Time Agêntico Clyro` / `time@clyro.local` | Autor dos commits locais |
 | `TEAM_RULES` | não | regras do Bruno (10/12/2026) | Substitui o texto das regras do time |
 | `ALLOW_LOCAL_REPOS` | não | `false` | Permite `file://` (só para testes locais) |
+| `GIT_PUSH_TOKEN` | p/ publicar | — | Token fine-grained do GitHub (Contents: write) |
+| `VERCEL_TOKEN` | p/ deploy | — | Token da Vercel (escopo do time) |
+| `VERCEL_TEAM_ID` | p/ deploy | — | ID do time na Vercel (`team_...`) |
+| `VERCEL_PROJECTS` | não | `{}` | JSON repositório → projeto Vercel |
 
 ## Regras do time (as mesmas do roteiro original)
 
@@ -181,8 +223,9 @@ Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
   `git config` são bloqueados; o shell dos agentes roda com ambiente
   limpo (sem as chaves de LLM).
 - Commits locais com mensagens claras, feitos durante a missão (para o
-  Revisor/QA conferi-los). Push só com aprovação — o serviço **não faz
-  push**.
+  Revisor/QA conferi-los). Push e deploy só após a aprovação do Bruno
+  no painel — aí o serviço publica automaticamente (ver "Publicação
+  automática").
 - Relatórios e mensagens de commit em pt-BR.
 
 ## Diferenças para o roteiro do Muse (adaptações honestas)

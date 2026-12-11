@@ -1,0 +1,188 @@
+// Publicação após aprovação do Bruno no painel:
+//   1) push dos commits da missão para a branch no GitHub (GIT_PUSH_TOKEN);
+//   2) deploy de produção no Vercel a partir desse commit (VERCEL_TOKEN).
+// Os agentes nunca fazem push/deploy sozinhos — só este módulo, e só
+// quando a missão concluída é aprovada (POST /missions/:id/approve).
+// Tokens vêm de variáveis de ambiente e nunca aparecem em logs/respostas.
+
+import { execFile } from 'node:child_process';
+
+function runGit(workdir, args, env = {}) {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, {
+      cwd: workdir,
+      timeout: 300000,
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0' },
+    }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`${stderr || err.message}`.trim()));
+      else resolve(stdout || '');
+    });
+  });
+}
+
+export function parseGithubRepo(repoUrl) {
+  const m = String(repoUrl || '').trim().match(
+    /^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/,
+  );
+  return m ? { owner: m[1], repo: m[2] } : null;
+}
+
+export function sanitize(text, secrets = []) {
+  let out = String(text || '');
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join('***');
+  }
+  // URLs com credencial embutida nunca vazam, mesmo sem o segredo conhecido.
+  return out.replace(/https:\/\/[^@\s/]+@/g, 'https://***@');
+}
+
+export function vercelProjectFor(config, owner, repo) {
+  const map = config.publish?.vercelProjects || {};
+  return map[`${owner}/${repo}`] || map[repo] || repo;
+}
+
+export function buildVercelDeploymentBody({ project, owner, repo, branch, sha }) {
+  return {
+    name: project,
+    project,
+    target: 'production',
+    gitSource: { type: 'github', org: owner, repo, ref: branch, sha },
+  };
+}
+
+async function pushToGithub(record, config) {
+  const token = config.publish?.gitPushToken || '';
+  if (!token) {
+    throw new Error('GIT_PUSH_TOKEN não configurado no Render — sem ele o serviço não consegue fazer push. Veja o README (Publicação automática).');
+  }
+  const gh = parseGithubRepo(record.repo_url);
+  if (!gh) throw new Error(`Repositório não é do GitHub: ${record.repo_url}`);
+  const branch = record.baseBranch || record.branch || 'main';
+  const remote = `https://x-access-token:${token}@github.com/${gh.owner}/${gh.repo}.git`;
+  const env = {
+    GIT_AUTHOR_NAME: config.gitUserName,
+    GIT_AUTHOR_EMAIL: config.gitUserEmail,
+    GIT_COMMITTER_NAME: config.gitUserName,
+    GIT_COMMITTER_EMAIL: config.gitUserEmail,
+  };
+  try {
+    // Se a branch avançou desde o clone, reaplica os commits da missão
+    // por cima (rebase). Conflito = erro claro, nada é forçado.
+    await runGit(record.workdir, ['fetch', remote, branch], env);
+    const remoteHead = (await runGit(record.workdir, ['rev-parse', 'FETCH_HEAD'], env)).trim();
+    const localHead = (await runGit(record.workdir, ['rev-parse', 'HEAD'], env)).trim();
+    if (remoteHead !== localHead && record.baseSha && remoteHead !== record.baseSha) {
+      await runGit(record.workdir, ['rebase', 'FETCH_HEAD'], env);
+    }
+    await runGit(record.workdir, ['push', remote, `HEAD:refs/heads/${branch}`], env);
+    const sha = (await runGit(record.workdir, ['rev-parse', 'HEAD'], env)).trim();
+    return {
+      owner: gh.owner,
+      repo: gh.repo,
+      branch,
+      sha,
+      commitUrl: `https://github.com/${gh.owner}/${gh.repo}/commit/${sha}`,
+      branchUrl: `https://github.com/${gh.owner}/${gh.repo}/tree/${branch}`,
+    };
+  } catch (err) {
+    // Rebase que falhou não pode deixar o clone no meio do caminho.
+    await runGit(record.workdir, ['rebase', '--abort'], env).catch(() => {});
+    throw new Error(`Push para o GitHub falhou: ${sanitize(err.message, [token])}`);
+  }
+}
+
+async function deployVercel(git, config, fetchImpl = fetch) {
+  const token = config.publish?.vercelToken || '';
+  if (!token) {
+    return { status: 'skipped', reason: 'VERCEL_TOKEN não configurado no Render — push feito, deploy não disparado.' };
+  }
+  const project = vercelProjectFor(config, git.owner, git.repo);
+  const teamId = config.publish?.vercelTeamId || '';
+  const url = `https://api.vercel.com/v13/deployments${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`;
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(buildVercelDeploymentBody({
+      project, owner: git.owner, repo: git.repo, branch: git.branch, sha: git.sha,
+    })),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
+    return { status: 'failed', project, reason: sanitize(msg, [token]) };
+  }
+  return {
+    status: 'created',
+    project,
+    deploymentId: data.id || null,
+    url: data.url ? `https://${data.url}` : null,
+    readyState: data.readyState || data.state || null,
+    inspectorUrl: data.inspectorUrl || null,
+  };
+}
+
+// Aprova e publica. Idempotente: missão já publicada devolve o registro
+// da publicação sem repetir push/deploy.
+export async function approveAndPublish(store, config, id, { fetchImpl, deployTarget = 'vercel' } = {}) {
+  const record = store.get(id);
+  if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
+  if (record.publish?.status === 'published') return record.publish;
+  if (record.status !== 'completed') {
+    throw Object.assign(
+      new Error(`Só missão concluída pode ser aprovada (status atual: ${record.status}).`),
+      { status: 409 },
+    );
+  }
+  if (record.review?.decision === 'rejected') {
+    throw Object.assign(
+      new Error('Esta missão foi desaprovada. Para corrigir, crie uma nova missão de correção.'),
+      { status: 409 },
+    );
+  }
+  const target = ['vercel', 'none', 'lovable'].includes(deployTarget) ? deployTarget : 'vercel';
+  const git = await pushToGithub(record, config);
+  const vercel = target === 'vercel'
+    ? await deployVercel(git, config, fetchImpl).catch((err) => ({
+        status: 'failed',
+        reason: sanitize(err.message, [config.publish?.vercelToken || '']),
+      }))
+    : { status: 'skipped', reason: target === 'lovable'
+        ? 'Destino de deploy: Lovable (publicado pelo painel com a chave do Lovable).'
+        : 'Destino de deploy: só GitHub, sem deploy.' };
+  const publish = {
+    status: 'published',
+    approvedAt: new Date().toISOString(),
+    deployTarget: target,
+    git,
+    vercel,
+  };
+  await store.update(id, { publish, review: { decision: 'approved', at: publish.approvedAt } });
+  return publish;
+}
+
+// Desaprovar: registra a decisão e o motivo; nada é publicado.
+// Missão já publicada não pode ser desaprovada (o push/deploy já foi).
+export async function rejectMission(store, id, reason = '') {
+  const record = store.get(id);
+  if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
+  if (record.publish?.status === 'published') {
+    throw Object.assign(
+      new Error('Esta missão já foi aprovada e publicada — não dá para desaprovar depois do push/deploy.'),
+      { status: 409 },
+    );
+  }
+  if (!['completed', 'blocked', 'failed'].includes(record.status)) {
+    throw Object.assign(
+      new Error(`Só missão terminada pode ser desaprovada (status atual: ${record.status}).`),
+      { status: 409 },
+    );
+  }
+  const review = {
+    decision: 'rejected',
+    reason: String(reason || '').slice(0, 2000),
+    at: new Date().toISOString(),
+  };
+  await store.update(id, { review });
+  return review;
+}

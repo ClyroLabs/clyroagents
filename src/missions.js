@@ -61,6 +61,10 @@ export class MissionStore {
       finishedAt: null,
       report: null,
       error: null,
+      baseSha: null,
+      baseBranch: null,
+      publish: null,
+      review: null,
     };
     this.missions.set(id, record);
     return record;
@@ -81,6 +85,8 @@ export class MissionStore {
       createdAt: m.createdAt,
       startedAt: m.startedAt,
       finishedAt: m.finishedAt,
+      publish: m.publish || null,
+      review: m.review || null,
     }));
   }
 
@@ -98,7 +104,9 @@ async function cloneRepo(record, { allowLocalRepos }) {
     throw new Error(`URL de repositório inválida: ${record.repo_url}`);
   }
   await fs.mkdir(path.dirname(record.workdir), { recursive: true });
-  const args = ['clone', '--depth', '1'];
+  // Clone completo (sem --depth): a publicação aprovada faz push dos
+  // commits da missão e pode precisar de rebase sobre a branch atual.
+  const args = ['clone'];
   if (record.branch) args.push('--branch', record.branch);
   args.push(record.repo_url, record.workdir);
   await runExecFile('git', args, {});
@@ -114,12 +122,17 @@ export async function commitIfChanged(workdir, message, { gitUserName, gitUserEm
   return hash;
 }
 
-export async function diffText(workdir) {
+export async function diffText(workdir, baseSha) {
+  // Diff contra o commit de onde a missão partiu: mostra também o que
+  // já foi commitado localmente pelo time (antes voltava vazio).
+  const ref = baseSha || 'HEAD';
   const tools = createTools(workdir);
-  const res = await tools.git({ args: ['diff', 'HEAD', '--stat'] });
+  const res = await tools.git({ args: ['diff', ref, '--stat'] });
   const head = res.ok ? res.output : '';
-  const resFull = await tools.git({ args: ['diff', 'HEAD'] });
-  return `${head}\n${resFull.ok ? resFull.output : ''}`.slice(0, 200000);
+  const resFull = await tools.git({ args: ['diff', ref] });
+  const body = resFull.ok ? resFull.output : '';
+  if (!head.trim() && !body.trim()) return '(sem alterações em relação ao início da missão)';
+  return `${head}\n${body}`.slice(0, 200000);
 }
 
 // Fila simples: uma missão por vez (o plano gratuito do Render não aguenta
@@ -139,6 +152,9 @@ async function executeMission(store, config, id) {
 
   try {
     await cloneRepo(record, { allowLocalRepos: config.allowLocalRepos });
+    const baseSha = (await gitIn(record.workdir, ['rev-parse', 'HEAD'])).trim();
+    const baseBranch = (await gitIn(record.workdir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+    await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
   } catch (err) {
     await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: `Falha ao clonar o repositório: ${err.message}` });
     notifyMissionDone(config, store.get(id)).catch(() => {});

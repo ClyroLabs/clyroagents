@@ -6,6 +6,9 @@
 //   GET  /missions/:id        → status + relatório final (pt-BR)
 //   GET  /missions/:id/diff   → git diff do trabalho (extra)
 //   GET  /missions/:id/file?path=... → conteúdo de um arquivo do trabalho (extra)
+//   POST /missions/:id/approve → aprovação: push no GitHub + deploy
+//                                de produção no Vercel (automáticos)
+//   POST /missions/:id/reject  → desaprovação (motivo opcional); nada publica
 //
 // Sem chave de LLM configurada o processo RECUSA iniciar (ver src/config.js).
 // Se TEAM_API_KEY estiver definida, as rotas /missions exigem
@@ -15,6 +18,7 @@ import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { loadConfig } from './src/config.js';
 import { MissionStore, enqueueMission, diffText } from './src/missions.js';
+import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
 import fs from 'node:fs/promises';
 
@@ -133,7 +137,31 @@ const server = http.createServer(async (req, res) => {
         const record = store.get(parts[1]);
         if (!record) return sendJson(res, 404, { error: 'Missão não encontrada.' });
         if (record.status === 'queued') return sendJson(res, 409, { error: 'Missão ainda não começou.' });
-        return sendText(res, 200, await diffText(record.workdir));
+        return sendText(res, 200, await diffText(record.workdir, record.baseSha));
+      }
+
+      if (req.method === 'POST' && parts.length === 3 && parts[2] === 'approve') {
+        let body = {};
+        try { body = await readBody(req); } catch { /* corpo é opcional */ }
+        try {
+          const publish = await approveAndPublish(store, config, parts[1], {
+            deployTarget: typeof body.deploy_target === 'string' ? body.deploy_target : 'vercel',
+          });
+          return sendJson(res, 200, { publish });
+        } catch (err) {
+          return sendJson(res, err.status || 502, { error: err.message });
+        }
+      }
+
+      if (req.method === 'POST' && parts.length === 3 && parts[2] === 'reject') {
+        let body = {};
+        try { body = await readBody(req); } catch { /* corpo é opcional */ }
+        try {
+          const review = await rejectMission(store, parts[1], body.reason || '');
+          return sendJson(res, 200, { review });
+        } catch (err) {
+          return sendJson(res, err.status || 502, { error: err.message });
+        }
       }
 
       if (req.method === 'GET' && parts.length === 3 && parts[2] === 'file') {
