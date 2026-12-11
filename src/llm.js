@@ -49,21 +49,29 @@ async function postJson(url, headers, body) {
 
 async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 8192 }) {
   const url = `${llm.baseUrl.replace(/\/$/, '')}/chat/completions`;
-  const data = await postJson(
-    url,
-    { Authorization: `Bearer ${llm.apiKey}` },
-    {
-      model: llm.model,
-      messages: [{ role: 'system', content: system }, ...messages],
-      temperature: 0.2,
-      max_tokens: maxTokens,
-    },
-  );
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
-    throw new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
+  // Modelos de raciocínio (ex.: gpt-oss) às vezes devolvem `content` vazio
+  // (quirk conhecido de parsing no lado do provedor). Reduzir o esforço de
+  // raciocínio e tentar de novo resolve na maioria dos casos.
+  const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(llm.model || '');
+  let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const data = await postJson(
+      url,
+      { Authorization: `Bearer ${llm.apiKey}` },
+      {
+        model: llm.model,
+        messages: [{ role: 'system', content: system }, ...messages],
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        ...(isReasoningModel ? { reasoning_effort: 'low' } : {}),
+      },
+    );
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) return content;
+    lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
+    if (attempt < 3) await sleep(2000 * attempt);
   }
-  return content;
+  throw lastError;
 }
 
 async function chatAnthropic(llm, { system, messages, maxTokens = 8192 }) {
