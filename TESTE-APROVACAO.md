@@ -1,0 +1,1 @@
+O fluxo de leitura, aprovação e publicação automática está funcionando.
