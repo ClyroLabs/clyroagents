@@ -130,6 +130,15 @@ export function loadConfig(env = process.env) {
     gitUserName: env.GIT_USER_NAME || 'Time Agêntico Clyro',
     gitUserEmail: env.GIT_USER_EMAIL || 'time@clyro.local',
     allowLocalRepos: env.ALLOW_LOCAL_REPOS === 'true',
+    // Notificação por WhatsApp ao fim da missão (opcional; ver src/notify.js).
+    // Sem as três primeiras variáveis, a notificação fica desligada.
+    notify: {
+      whatsappToken: env.WHATSAPP_TOKEN || '',
+      whatsappPhoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID || '',
+      whatsappTo: (env.NOTIFY_WHATSAPP_TO || '').replace(/\D/g, ''),
+      whatsappTemplate: env.NOTIFY_WHATSAPP_TEMPLATE || '',
+      whatsappTemplateLang: env.NOTIFY_WHATSAPP_TEMPLATE_LANG || 'pt_BR',
+    },
     // Permite trocar as regras do time por variável de ambiente; sem ela, valem
     // as regras originais definidas pelo Bruno (ver team.js DEFAULT_RULES).
     rulesOverride: env.TEAM_RULES || '',

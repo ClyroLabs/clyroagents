@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { validateRepoUrl } from './guardrails.js';
 import { runTeam } from './team.js';
 import { createTools } from './tools.js';
+import { notifyMissionDone } from './notify.js';
 
 function runExecFile(file, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -140,6 +141,7 @@ async function executeMission(store, config, id) {
     await cloneRepo(record, { allowLocalRepos: config.allowLocalRepos });
   } catch (err) {
     await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: `Falha ao clonar o repositório: ${err.message}` });
+    notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
   }
 
@@ -157,6 +159,7 @@ async function executeMission(store, config, id) {
 
   if (report.status === 'failed') {
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
+    notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
   }
 
@@ -166,4 +169,5 @@ async function executeMission(store, config, id) {
     finishedAt: new Date().toISOString(),
     report,
   });
+  notifyMissionDone(config, store.get(id)).catch(() => {});
 }
