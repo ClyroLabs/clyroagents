@@ -92,9 +92,17 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
     if (typeof content === 'string' && content.trim()) return content;
-    const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+    // Quirk confirmado do gpt-oss na Groq: finish_reason=stop, content vazio
+    // e a resposta final desviada para reasoning_content. Aproveitar esse
+    // texto (a partir da última ação JSON, se houver) em vez de matar a
+    // missão; o parser do agente extrai o JSON e, se falhar, pede correção.
+    const reasoning = choice?.message?.reasoning_content || choice?.message?.reasoning;
+    if (typeof reasoning === 'string' && reasoning.trim()) {
+      const lastAction = reasoning.lastIndexOf('{"action"');
+      return lastAction >= 0 ? reasoning.slice(lastAction) : reasoning;
+    }
     lastError = new Error(
-      `Resposta do LLM sem conteúdo de texto (chat/completions, finish_reason=${choice?.finish_reason || '?'}, reasoning=${hasReasoning ? 'sim' : 'não'}).`,
+      `Resposta do LLM sem conteúdo de texto (chat/completions, finish_reason=${choice?.finish_reason || '?'}, reasoning=não).`,
     );
     if (attempt < 5) await sleep(3000 * attempt);
   }
