@@ -16,9 +16,22 @@ function isRetryableStatus(status) {
   return status === 429 || status >= 500;
 }
 
+// Espera antes de tentar de novo. No 429 (limite do plano gratuito, ex.:
+// Groq 8 mil tokens/min), respeita o "try again in Xs" do provedor e cresce
+// a espera — os 3 engenheiros em paralelo estouram a janela de 1 minuto e
+// precisam se espaçar, senão a missão morre no limite.
+function retryDelayMs(status, text, attempt) {
+  if (status === 429) {
+    const m = /try again in ([\d.]+)s/i.exec(text || '');
+    const suggested = m ? Math.ceil(parseFloat(m[1]) * 1000) + 1000 : 0;
+    return Math.min(60000, Math.max(suggested, 5000 * attempt));
+  }
+  return 2000 * attempt;
+}
+
 async function postJson(url, headers, body) {
   let lastError;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  for (let attempt = 1; attempt <= 8; attempt += 1) {
     let res;
     try {
       res = await fetch(url, {
@@ -38,8 +51,10 @@ async function postJson(url, headers, body) {
     if (res.ok) return res.json();
     const text = (await res.text().catch(() => '')).slice(0, 500);
     lastError = new Error(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`);
-    if (isRetryableStatus(res.status) && attempt < 3) {
-      await sleep(2000 * attempt);
+    // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado.
+    const maxAttempts = res.status === 429 ? 8 : 3;
+    if (isRetryableStatus(res.status) && attempt < maxAttempts) {
+      await sleep(retryDelayMs(res.status, text, attempt));
       continue;
     }
     throw lastError;
@@ -47,7 +62,7 @@ async function postJson(url, headers, body) {
   throw lastError;
 }
 
-async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 8192 }) {
+async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 }) {
   const url = `${llm.baseUrl.replace(/\/$/, '')}/chat/completions`;
   // Modelos de raciocínio (ex.: gpt-oss) às vezes devolvem `content` vazio
   // (quirk conhecido de parsing no lado do provedor). Reduzir o esforço de
@@ -74,7 +89,7 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 8192 })
   throw lastError;
 }
 
-async function chatAnthropic(llm, { system, messages, maxTokens = 8192 }) {
+async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }) {
   const data = await postJson(
     'https://api.anthropic.com/v1/messages',
     { 'x-api-key': llm.apiKey, 'anthropic-version': '2023-06-01' },
