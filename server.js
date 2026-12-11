@@ -30,7 +30,7 @@ try {
   process.exit(1);
 }
 
-const store = new MissionStore(config.dataDir);
+const store = new MissionStore(config.dataDir, config.supabase);
 await store.load();
 
 const MAX_BODY_BYTES = 100 * 1024;
@@ -188,5 +188,6 @@ server.listen(config.port, config.host, () => {
   console.log(`Time agêntico da Clyro no ar — http://${config.host}:${config.port}`);
   console.log(`Provedor de LLM: ${config.llm.provider} (${config.llm.model}) via ${config.llm.baseUrl}`);
   console.log(`Diretório de dados: ${config.dataDir}`);
-  console.log(`Autenticação por TEAM_API_KEY: ${config.teamApiKey ? 'ativa' : 'desativada (defina TEAM_API_KEY em produção)'}`);
+  console.log(`Persistência de missões no Supabase: ${config.supabase.url && config.supabase.serviceKey ? 'ativa' : 'desligada (só disco temporário)'}`);
+console.log(`Autenticação por TEAM_API_KEY: ${config.teamApiKey ? 'ativa' : 'desativada (defina TEAM_API_KEY em produção)'}`);
 });

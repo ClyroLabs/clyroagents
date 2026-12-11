@@ -271,3 +271,19 @@ Verificado em 11/12/2026, sem chaves reais:
 
 Antes de usar em produção, rode uma missão de teste com a chave do Groq
 e confira o relatório.
+
+## Persistência das missões (Supabase)
+
+Sem persistência, as missões vivem no disco temporário do Render e somem em
+reinício/deploy. Para manter a lista e os relatórios:
+
+1. No projeto Supabase do painel (`painel-time-agentico`), execute o SQL de
+   `supabase-estrutura-v3.sql` (tabela `panel_missions`).
+2. No Render, defina `SUPABASE_URL` (URL do projeto) e
+   `SUPABASE_SERVICE_KEY` (service_role — fica só no Render, nunca no
+   painel nem no chat).
+
+Com isso o serviço grava cada missão no Supabase e restaura a lista ao
+iniciar. Missão que estava na fila/rodando num reinício é marcada como
+interrompida. O clone de trabalho continua temporário: aprovar uma missão
+antiga após reinício exige o clone ainda existir.

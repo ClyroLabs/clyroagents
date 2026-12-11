@@ -24,10 +24,21 @@ async function gitIn(workdir, args, env = {}) {
 }
 
 export class MissionStore {
-  constructor(dataDir) {
+  constructor(dataDir, supabase = null, fetchImpl = fetch) {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'missions.json');
     this.missions = new Map();
+    this.supabase = supabase && supabase.url && supabase.serviceKey ? supabase : null;
+    this.fetchImpl = fetchImpl;
+  }
+
+  supabaseHeaders(extra = {}) {
+    return {
+      apikey: this.supabase.serviceKey,
+      Authorization: `Bearer ${this.supabase.serviceKey}`,
+      'Content-Type': 'application/json',
+      ...extra,
+    };
   }
 
   async load() {
@@ -38,12 +49,57 @@ export class MissionStore {
     } catch {
       // Sem arquivo ainda: começa vazio.
     }
+    if (this.supabase) {
+      try {
+        const res = await this.fetchImpl(
+          `${this.supabase.url}/rest/v1/panel_missions?select=record&order=updated_at.asc`,
+          { headers: this.supabaseHeaders() },
+        );
+        if (res.ok) {
+          for (const row of await res.json()) {
+            if (row.record && row.record.id) this.missions.set(row.record.id, row.record);
+          }
+          console.log(`Missões restauradas do Supabase: ${this.missions.size}.`);
+        } else {
+          console.error(`Supabase panel_missions: HTTP ${res.status} ao restaurar missões.`);
+        }
+      } catch (err) {
+        console.error(`Supabase panel_missions inacessível ao restaurar: ${err.message}`);
+      }
+    }
+    // Missão que estava na fila/rodando quando o serviço caiu não retoma:
+    // marca como interrompida para não ficar "em execução" para sempre.
+    for (const m of this.missions.values()) {
+      if (m.status === 'queued' || m.status === 'running') {
+        m.status = 'failed';
+        m.phase = m.phase || 'interrompida';
+        m.finishedAt = m.finishedAt || new Date().toISOString();
+        m.error = m.error || 'Missão interrompida por reinício do serviço. Crie uma nova missão para tentar de novo.';
+      }
+    }
   }
 
   async save() {
     const tmp = `${this.file}.tmp`;
     await fs.writeFile(tmp, JSON.stringify([...this.missions.values()], null, 2), 'utf8');
     await fs.rename(tmp, this.file);
+    if (this.supabase && this.missions.size) {
+      try {
+        const rows = [...this.missions.values()].map((record) => ({
+          id: record.id,
+          record,
+          updated_at: record.updatedAt || new Date().toISOString(),
+        }));
+        const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
+          method: 'POST',
+          headers: this.supabaseHeaders({ Prefer: 'resolution=merge-duplicates' }),
+          body: JSON.stringify(rows),
+        });
+        if (!res.ok) console.error(`Supabase panel_missions: HTTP ${res.status} ao salvar missões.`);
+      } catch (err) {
+        console.error(`Supabase panel_missions inacessível ao salvar: ${err.message}`);
+      }
+    }
   }
 
   create({ mission, repo_url, branch }) {
@@ -65,6 +121,7 @@ export class MissionStore {
       baseBranch: null,
       publish: null,
       review: null,
+      updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
     return record;
@@ -93,7 +150,7 @@ export class MissionStore {
   async update(id, patch) {
     const record = this.missions.get(id);
     if (!record) return null;
-    Object.assign(record, patch);
+    Object.assign(record, patch, { updatedAt: new Date().toISOString() });
     await this.save();
     return record;
   }

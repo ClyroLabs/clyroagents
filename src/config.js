@@ -134,6 +134,14 @@ export function loadConfig(env = process.env) {
     host: env.HOST || '0.0.0.0',
     llm,
     teamApiKey: env.TEAM_API_KEY || '',
+    // Persistência das missões no Supabase do painel (opcional, recomendado):
+    // sem isso a lista vive só no disco temporário do Render e some em
+    // reinício/deploy. SUPABASE_SERVICE_KEY é a service_role do projeto
+    // painel-time-agentico — fica só no Render, nunca no painel/chat.
+    supabase: {
+      url: (env.SUPABASE_URL || '').replace(/\/$/, ''),
+      serviceKey: env.SUPABASE_SERVICE_KEY || '',
+    },
     maxAgentSteps: Number(env.MAX_AGENT_STEPS || 50),
     dataDir: env.DATA_DIR || new URL('./data', import.meta.url).pathname,
     gitUserName: env.GIT_USER_NAME || 'Time Agêntico Clyro',
