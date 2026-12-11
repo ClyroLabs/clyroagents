@@ -9,6 +9,7 @@ import { validateRepoUrl } from './guardrails.js';
 import { runTeam } from './team.js';
 import { createTools } from './tools.js';
 import { notifyMissionDone } from './notify.js';
+import { sanitizeSecret } from './config.js';
 
 function runExecFile(file, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -102,7 +103,7 @@ export class MissionStore {
     }
   }
 
-  create({ mission, repo_url, branch }) {
+  create({ mission, repo_url, branch, llmMeta }) {
     const id = randomUUID();
     const record = {
       id,
@@ -121,6 +122,8 @@ export class MissionStore {
       baseBranch: null,
       publish: null,
       review: null,
+      // Só provedor/modelo do LLM do cliente — a chave nunca entra no registro.
+      llm: llmMeta || null,
       updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
@@ -196,12 +199,15 @@ export async function diffText(workdir, baseSha) {
 // várias missões com 3 agentes em paralelo ao mesmo tempo).
 let queue = Promise.resolve();
 
-export function enqueueMission(store, config, id) {
-  queue = queue.then(() => executeMission(store, config, id)).catch(() => {});
+// llmOverride (chave do cliente) vive só nesta closure em memória:
+// não vai para o registro, o disco, o Supabase nem o relatório.
+export function enqueueMission(store, config, id, llmOverride = null) {
+  queue = queue.then(() => executeMission(store, config, id, llmOverride)).catch(() => {});
   return queue;
 }
 
-async function executeMission(store, config, id) {
+async function executeMission(store, config, id, llmOverride = null) {
+  const secret = llmOverride ? llmOverride.apiKey : '';
   const record = store.get(id);
   if (!record) return;
   const startedAt = new Date().toISOString();
@@ -213,13 +219,13 @@ async function executeMission(store, config, id) {
     const baseBranch = (await gitIn(record.workdir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
   } catch (err) {
-    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: `Falha ao clonar o repositório: ${err.message}` });
+    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: sanitizeSecret(`Falha ao clonar o repositório: ${err.message}`, secret) });
     notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
   }
 
   const report = await runTeam({
-    llm: config.llm,
+    llm: llmOverride || config.llm,
     mission: record.mission,
     workdir: record.workdir,
     maxSteps: config.maxAgentSteps,
@@ -228,7 +234,7 @@ async function executeMission(store, config, id) {
     onPhase: (phase) => {
       store.update(id, { phase }).catch(() => {});
     },
-  }).catch((err) => ({ status: 'failed', error: err.message }));
+  }).catch((err) => ({ status: 'failed', error: sanitizeSecret(err.message, secret) }));
 
   if (report.status === 'failed') {
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
@@ -236,6 +242,7 @@ async function executeMission(store, config, id) {
     return;
   }
 
+  if (secret && report.report_text) report.report_text = sanitizeSecret(report.report_text, secret);
   await store.update(id, {
     status: report.status,
     phase: 'report',

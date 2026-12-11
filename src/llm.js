@@ -29,7 +29,8 @@ function retryDelayMs(status, text, attempt) {
   return 2000 * attempt;
 }
 
-async function postJson(url, headers, body) {
+async function postJson(url, headers, body, secret = '') {
+  const clean = (t) => (secret ? String(t).split(secret).join('[chave omitida]') : String(t));
   let lastError;
   for (let attempt = 1; attempt <= 8; attempt += 1) {
     let res;
@@ -41,7 +42,7 @@ async function postJson(url, headers, body) {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch (err) {
-      lastError = new Error(`Falha de rede ao chamar o LLM (${url}): ${err.message}`);
+      lastError = new Error(clean(`Falha de rede ao chamar o LLM (${url}): ${err.message}`));
       if (attempt < 3) {
         await sleep(2000 * attempt);
         continue;
@@ -50,7 +51,7 @@ async function postJson(url, headers, body) {
     }
     if (res.ok) return res.json();
     const text = (await res.text().catch(() => '')).slice(0, 500);
-    lastError = new Error(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`);
+    lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
     // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado.
     const maxAttempts = res.status === 429 ? 8 : 3;
     if (isRetryableStatus(res.status) && attempt < maxAttempts) {
@@ -88,6 +89,7 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
         max_tokens: effectiveMaxTokens,
         ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
       },
+      llm.apiKey,
     );
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
@@ -114,6 +116,7 @@ async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }) {
     'https://api.anthropic.com/v1/messages',
     { 'x-api-key': llm.apiKey, 'anthropic-version': '2023-06-01' },
     { model: llm.model, max_tokens: maxTokens, system, messages, temperature: 0.2 },
+    llm.apiKey,
   );
   const text = (data?.content || [])
     .filter((block) => block.type === 'text')

@@ -287,3 +287,22 @@ Com isso o serviço grava cada missão no Supabase e restaura a lista ao
 iniciar. Missão que estava na fila/rodando num reinício é marcada como
 interrompida. O clone de trabalho continua temporário: aprovar uma missão
 antiga após reinício exige o clone ainda existir.
+
+## LLM do cliente por missão (Strata AI)
+
+`POST /missions` aceita `llm` opcional — a chave do próprio cliente,
+usada só naquela missão (todos os agentes) e **nunca persistida**: não vai
+para o registro da missão, `data/missions.json`, Supabase, relatório nem
+logs (erros do provedor são sanitizados). No registro ficam só
+`llm: { provider, model }`.
+
+```json
+{ "mission": "...", "repo_url": "https://github.com/...",
+  "llm": { "provider": "groq", "api_key": "<chave do cliente>", "model": "openai/gpt-oss-120b" } }
+```
+
+Provedores: `groq`, `gemini`, `openrouter` (gratuitos), `openai`,
+`anthropic` (caminho nativo), `xai` e `custom` (OpenAI-compatível, exige
+`base_url` + `model`). `base_url` precisa ser https pública — localhost e
+IPs privados são recusados (anti-SSRF; resolução DNS de domínio público
+para IP privado não é verificada). Sem `llm`, vale o provedor do ambiente.

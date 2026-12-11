@@ -2,7 +2,8 @@
 //
 //   GET  /health              → { status: 'ok', provider, model }
 //   GET  /missions            → lista resumida das missões
-//   POST /missions            → { mission, repo_url, branch? } → 202 { id, status }
+//   POST /missions            → { mission, repo_url, branch?, llm? } → 202 { id, status }
+//                                llm opcional = chave do cliente p/ esta missão (nunca persistida)
 //   GET  /missions/:id        → status + relatório final (pt-BR)
 //   GET  /missions/:id/diff   → git diff do trabalho (extra)
 //   GET  /missions/:id/file?path=... → conteúdo de um arquivo do trabalho (extra)
@@ -16,7 +17,7 @@
 
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { loadConfig } from './src/config.js';
+import { loadConfig, resolveMissionLlm } from './src/config.js';
 import { MissionStore, enqueueMission, diffText } from './src/missions.js';
 import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
@@ -83,6 +84,10 @@ async function readBody(req) {
 function publicMission(record) {
   if (!record) return null;
   const { workdir, ...rest } = record;
+  // Defesa em profundidade: a chave do cliente nunca sai pela API.
+  if (rest.llm && typeof rest.llm === 'object') {
+    rest.llm = { provider: rest.llm.provider || null, model: rest.llm.model || null };
+  }
   return rest;
 }
 
@@ -121,9 +126,20 @@ const server = http.createServer(async (req, res) => {
         if (branch && !/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/.test(branch)) {
           return sendJson(res, 400, { error: 'Campo branch inválido.' });
         }
-        const record = store.create({ mission, repo_url: repoUrl, branch });
+        let llmOverride = null;
+        try {
+          llmOverride = resolveMissionLlm(body.llm);
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+        const record = store.create({
+          mission, repo_url: repoUrl, branch,
+          llmMeta: llmOverride
+            ? { provider: llmOverride.providerKey, model: llmOverride.model }
+            : null,
+        });
         await store.save();
-        enqueueMission(store, config, record.id);
+        enqueueMission(store, config, record.id, llmOverride);
         return sendJson(res, 202, { id: record.id, status: 'queued' });
       }
 

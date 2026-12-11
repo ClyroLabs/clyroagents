@@ -9,7 +9,7 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/guardrails.test.js test/config-agent.test.js test/notify.test.js test/publish.test.js test/missions-store.test.js"
+    "test": "node --test test/guardrails.test.js test/config-agent.test.js test/notify.test.js test/publish.test.js test/missions-store.test.js test/llm-override.test.js"
   },
   "type": "module",
   "version": "1.0.0"
