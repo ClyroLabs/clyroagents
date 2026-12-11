@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: time-agentico-clyro
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Provedor de LLM gratuito (recomendado: Groq — plano gratuito permanente,
+      # sem cartão). Troque a base e o modelo para usar Gemini ou OpenRouter.
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: LLM_MODEL
+        value: openai/gpt-oss-120b
+      # A chave NÃO vai aqui: configure LLM_API_KEY no dashboard do Render
+      # (Environment Variables) após criar o serviço.
+      - key: LLM_API_KEY
+        sync: false
+      # Chave de acesso à API do time (gerada automaticamente pelo Render).
+      # Envie como Authorization: Bearer <TEAM_API_KEY> nas chamadas.
+      - key: TEAM_API_KEY
+        generateValue: true

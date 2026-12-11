@@ -1,0 +1,151 @@
+// Servidor HTTP do time agêntico da Clyro (standalone, para o Render).
+//
+//   GET  /health              → { status: 'ok', provider, model }
+//   GET  /missions            → lista resumida das missões
+//   POST /missions            → { mission, repo_url, branch? } → 202 { id, status }
+//   GET  /missions/:id        → status + relatório final (pt-BR)
+//   GET  /missions/:id/diff   → git diff do trabalho (extra)
+//   GET  /missions/:id/file?path=... → conteúdo de um arquivo do trabalho (extra)
+//
+// Sem chave de LLM configurada o processo RECUSA iniciar (ver src/config.js).
+// Se TEAM_API_KEY estiver definida, as rotas /missions exigem
+// Authorization: Bearer <TEAM_API_KEY>.
+
+import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { loadConfig } from './src/config.js';
+import { MissionStore, enqueueMission, diffText } from './src/missions.js';
+import { resolveWorkPath } from './src/guardrails.js';
+import fs from 'node:fs/promises';
+
+let config;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error(`\n${err.message}\n`);
+  process.exit(1);
+}
+
+const store = new MissionStore(config.dataDir);
+await store.load();
+
+const MAX_BODY_BYTES = 100 * 1024;
+
+function sendJson(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(data);
+}
+
+function sendText(res, status, body, contentType = 'text/plain; charset=utf-8') {
+  res.writeHead(status, { 'Content-Type': contentType });
+  res.end(body);
+}
+
+function authorized(req) {
+  if (!config.teamApiKey) return true;
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token || token.length !== config.teamApiKey.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(token), Buffer.from(config.teamApiKey));
+  } catch {
+    return false;
+  }
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Error('Corpo da requisição grande demais (máx. 100 KB).');
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text.trim()) return {};
+  return JSON.parse(text);
+}
+
+function publicMission(record) {
+  if (!record) return null;
+  const { workdir, ...rest } = record;
+  return rest;
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const parts = url.pathname.split('/').filter(Boolean);
+
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return sendJson(res, 200, { status: 'ok', provider: config.llm.provider, model: config.llm.model });
+    }
+
+    if (parts[0] === 'missions') {
+      if (!authorized(req)) return sendJson(res, 401, { error: 'Não autorizado. Envie Authorization: Bearer <TEAM_API_KEY>.' });
+
+      if (req.method === 'GET' && parts.length === 1) {
+        return sendJson(res, 200, { missions: store.list() });
+      }
+
+      if (req.method === 'POST' && parts.length === 1) {
+        let body;
+        try {
+          body = await readBody(req);
+        } catch (err) {
+          return sendJson(res, 400, { error: `Corpo inválido: ${err.message}` });
+        }
+        const mission = typeof body.mission === 'string' ? body.mission.trim() : '';
+        const repoUrl = typeof body.repo_url === 'string' ? body.repo_url.trim() : '';
+        const branch = typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : null;
+        if (!mission) return sendJson(res, 400, { error: 'Campo obrigatório: mission (string não vazia).' });
+        if (!repoUrl) return sendJson(res, 400, { error: 'Campo obrigatório: repo_url (URL git https:// ou git@).' });
+        if (branch && !/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/.test(branch)) {
+          return sendJson(res, 400, { error: 'Campo branch inválido.' });
+        }
+        const record = store.create({ mission, repo_url: repoUrl, branch });
+        await store.save();
+        enqueueMission(store, config, record.id);
+        return sendJson(res, 202, { id: record.id, status: 'queued' });
+      }
+
+      if (req.method === 'GET' && parts.length === 2) {
+        const record = store.get(parts[1]);
+        if (!record) return sendJson(res, 404, { error: 'Missão não encontrada.' });
+        return sendJson(res, 200, publicMission(record));
+      }
+
+      if (req.method === 'GET' && parts.length === 3 && parts[2] === 'diff') {
+        const record = store.get(parts[1]);
+        if (!record) return sendJson(res, 404, { error: 'Missão não encontrada.' });
+        if (record.status === 'queued') return sendJson(res, 409, { error: 'Missão ainda não começou.' });
+        return sendText(res, 200, await diffText(record.workdir));
+      }
+
+      if (req.method === 'GET' && parts.length === 3 && parts[2] === 'file') {
+        const record = store.get(parts[1]);
+        if (!record) return sendJson(res, 404, { error: 'Missão não encontrada.' });
+        const filePath = url.searchParams.get('path') || '';
+        try {
+          const file = resolveWorkPath(record.workdir, filePath);
+          const content = await fs.readFile(file, 'utf8');
+          return sendText(res, 200, content);
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+    }
+
+    return sendJson(res, 404, { error: 'Rota não encontrada.' });
+  } catch (err) {
+    return sendJson(res, 500, { error: `Erro interno: ${err.message}` });
+  }
+});
+
+server.listen(config.port, config.host, () => {
+  console.log(`Time agêntico da Clyro no ar — http://${config.host}:${config.port}`);
+  console.log(`Provedor de LLM: ${config.llm.provider} (${config.llm.model}) via ${config.llm.baseUrl}`);
+  console.log(`Diretório de dados: ${config.dataDir}`);
+  console.log(`Autenticação por TEAM_API_KEY: ${config.teamApiKey ? 'ativa' : 'desativada (defina TEAM_API_KEY em produção)'}`);
+});

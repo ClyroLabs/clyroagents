@@ -1,2 +1,231 @@
-# clyroagents
-Sistema agêntico da Clyro Labs para atuar como suporte ao setor de TI da startup
+# Time Agêntico da Clyro — serviço standalone (Render)
+
+O time agêntico da Clyro Labs como um serviço HTTP em Node.js, para o Bruno
+usar o time em outros projetos, fora do Muse.
+
+É o **mesmo time** do roteiro `time-agentico-clyro` do Muse: Arquiteto →
+3 engenheiros em paralelo → Revisor/QA (com uma rodada de reparo) →
+relatório final em pt-BR. Mesmos papéis, mesmas regras, mesmos contratos
+JSON de saída.
+
+## Arquitetura
+
+```
+POST /missions ──► clona o repo ──► Arquiteto planeja (3 trilhas)
+                                     └─► 3 engenheiros em paralelo
+                                     └─► Revisor/QA verifica
+                                           └─► se reprovar: 1 rodada de reparo + 2ª verificação
+                                     └─► relatório final em pt-BR
+GET /missions/:id ──► status + relatório
+```
+
+Zero dependências externas — só Node 20 (fetch nativo, `http`, `git` via
+linha de comando). Arquivos:
+
+| Arquivo | Papel |
+|---|---|
+| `server.js` | HTTP API (`/health`, `/missions`, `/missions/:id`, `/diff`, `/file`) |
+| `src/config.js` | Variáveis de ambiente e escolha do provedor de LLM |
+| `src/llm.js` | Cliente de LLM (OpenAI-compatível, Anthropic, OpenAI) |
+| `src/guardrails.js` | Bloqueios em código: `.env`, relatórios de scan, exfiltração |
+| `src/tools.js` | Ferramentas dos agentes (arquivos, git, shell no repo) |
+| `src/agent.js` | Loop agente: LLM ↔ ferramentas até `finish` |
+| `src/team.js` | Orquestração das 4 fases + prompts + relatório |
+| `src/missions.js` | Fila, clone, commits, armazenamento das missões |
+| `render.yaml` | Serviço web no Render (Node 20) |
+| `test/` | Testes (`npm test`, sem chaves) |
+
+## Provedor de LLM — gratuito (recomendado: Groq)
+
+O serviço usa um endpoint **compatível com OpenAI**: `LLM_BASE_URL` +
+`LLM_API_KEY` + `LLM_MODEL`. Sem nenhuma chave configurada, o serviço
+**recusa iniciar** e diz quais variáveis faltam.
+
+### Groq (recomendado)
+
+Plano gratuito permanente, sem cartão.
+
+1. Crie a conta em https://console.groq.com e, em **API Keys**, crie uma chave.
+2. Use:
+   - `LLM_BASE_URL=https://api.groq.com/openai/v1`
+   - `LLM_MODEL=openai/gpt-oss-120b` (ou `qwen/qwen3-32b`)
+   - `LLM_API_KEY=<a chave criada>`
+
+### Gemini (Google AI Studio)
+
+1. Em https://aistudio.google.com, crie uma chave em **Get API key**.
+2. Use:
+   - `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`
+   - `LLM_MODEL=gemini-2.5-flash`
+   - `LLM_API_KEY=<a chave criada>`
+
+### OpenRouter
+
+1. Crie a conta e uma chave em https://openrouter.ai.
+2. Use:
+   - `LLM_BASE_URL=https://openrouter.ai/api/v1`
+   - `LLM_MODEL=<modelo>:free` — ex.: `meta-llama/llama-3.3-70b-instruct:free`
+   - `LLM_API_KEY=<a chave criada>`
+
+### Alternativas pagas (se preferir)
+
+- **Anthropic nativo:** `ANTHROPIC_API_KEY` (+ `ANTHROPIC_MODEL`, padrão `claude-sonnet-4-20250514`).
+- **OpenAI nativo:** `OPENAI_API_KEY` (+ `OPENAI_MODEL`, padrão `gpt-4o`).
+
+Prioridade quando `LLM_PROVIDER=auto` (padrão): `LLM_API_KEY` →
+Anthropic → OpenAI. `LLM_PROVIDER` pode ser `auto`,
+`openai-compatible`, `anthropic` ou `openai`.
+
+> **A chave vai nas variáveis de ambiente do Render, nunca no código.**
+> Nenhum arquivo deste serviço contém chaves.
+
+## Deploy no Render (passo a passo)
+
+1. Suba este diretório para um repositório no GitHub (ex.: `ClyroLabs/time-agentico-render`).
+2. No Render (https://dashboard.render.com) → **New +** → **Web Service** →
+   conecte o repositório.
+3. O Render detecta o `render.yaml` (Blueprint): nome
+   `time-agentico-clyro`, runtime Node 20, `npm install` para build,
+   `node server.js` para start, health check em `/health`.
+4. Em **Environment Variables**, configure:
+   - `LLM_BASE_URL=https://api.groq.com/openai/v1`
+   - `LLM_MODEL=openai/gpt-oss-120b`
+   - `LLM_API_KEY=<sua chave do Groq>` (o Blueprint já deixa o campo
+     pendente — preencha no dashboard)
+   - `TEAM_API_KEY` é gerada automaticamente pelo Render.
+5. Clique em **Create Web Service** e aguarde o deploy.
+6. Teste: `curl https://<sua-url>.onrender.com/health` →
+   `{"status":"ok","provider":"openai-compatible","model":"openai/gpt-oss-120b"}`.
+
+Atenção ao plano gratuito do Render: a instância dorme após inatividade e
+o disco é efêmero — missões e relatórios vivem em `data/` e se perdem num
+redeploy ou restart. Para uso sério, use um plano pago (a instância fica
+sempre ligada) e guarde os relatórios via API. Missões rodam **uma por vez**
+(fila), para não sobrecarregar a instância.
+
+## API
+
+Autenticação (se `TEAM_API_KEY` estiver definida — recomendado em
+produção): `Authorization: Bearer <TEAM_API_KEY>` em todas as rotas
+`/missions`. O `/health` é público.
+
+### Criar uma missão
+
+```bash
+curl -X POST https://<sua-url>.onrender.com/missions \
+  -H "Authorization: Bearer $TEAM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"mission":"Corrigir o bug de login e cobrir com testes","repo_url":"https://github.com/ClyroLabs/clyromed.git","branch":"main"}'
+# → 202 {"id":"...","status":"queued"}
+```
+
+`repo_url` aceita `https://...` e `git@...`. `branch` é opcional (usa o
+padrão do repositório).
+
+### Consultar status e relatório
+
+```bash
+curl https://<sua-url>.onrender.com/missions/<id> \
+  -H "Authorization: Bearer $TEAM_API_KEY"
+```
+
+Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
+`failed`), `phase` (`clone`, `inspect`, `implement`, `verify`, `repair`,
+`report`), `error` (se falhou) e `report` (quando termina):
+
+```json
+{
+  "status": "completed",
+  "report": {
+    "summary": "...",
+    "files_changed": ["src/login.js", "RELATORIO-MISSAO.md"],
+    "commits": ["a1b2c3d"],
+    "verification": {"passed": true, "feedback": "..."},
+    "report_text": "# Relatório da missão — concluída\n..."
+  }
+}
+```
+
+### Extras (leitura do trabalho)
+
+- `GET /missions/:id/diff` — `git diff` do trabalho (texto).
+- `GET /missions/:id/file?path=src/login.js` — conteúdo de um arquivo do
+  trabalho (respeita os guardrails).
+
+## Variáveis de ambiente
+
+| Variável | Obrigatória | Padrão | Descrição |
+|---|---|---|---|
+| `LLM_BASE_URL` | com `LLM_API_KEY` | `https://api.groq.com/openai/v1` | Base do endpoint OpenAI-compatível |
+| `LLM_API_KEY` | sim (uma das 3 opções) | — | Chave do provedor OpenAI-compatível |
+| `LLM_MODEL` | com `LLM_API_KEY` | `openai/gpt-oss-120b` | Modelo |
+| `ANTHROPIC_API_KEY` | alternativa | — | Chave Anthropic |
+| `ANTHROPIC_MODEL` | não | `claude-sonnet-4-20250514` | Modelo Anthropic |
+| `OPENAI_API_KEY` | alternativa | — | Chave OpenAI |
+| `OPENAI_MODEL` | não | `gpt-4o` | Modelo OpenAI |
+| `LLM_PROVIDER` | não | `auto` | `auto`, `openai-compatible`, `anthropic`, `openai` |
+| `TEAM_API_KEY` | recomendado | — | Chave de acesso à API do time |
+| `PORT` | não | `3000` | Porta do servidor |
+| `DATA_DIR` | não | `./data` | Missões e clones de trabalho |
+| `MAX_AGENT_STEPS` | não | `50` | Passos máximos por agente |
+| `GIT_USER_NAME` / `GIT_USER_EMAIL` | não | `Time Agêntico Clyro` / `time@clyro.local` | Autor dos commits locais |
+| `TEAM_RULES` | não | regras do Bruno (10/12/2026) | Substitui o texto das regras do time |
+| `ALLOW_LOCAL_REPOS` | não | `false` | Permite `file://` (só para testes locais) |
+
+## Regras do time (as mesmas do roteiro original)
+
+- Nunca ler `.env` / `.env.local` nem `trivy_report*.txt`; nunca
+  reproduzir valores de segredos. Esses bloqueios estão **em código**
+  (`src/guardrails.js`), não só no prompt.
+- Nada fora do escopo sem aprovação; nada de exfiltração: comandos de
+  rede (`curl`, `wget`, `ssh`, `scp`...), `git push`, `git remote` e
+  `git config` são bloqueados; o shell dos agentes roda com ambiente
+  limpo (sem as chaves de LLM).
+- Commits locais com mensagens claras, feitos durante a missão (para o
+  Revisor/QA conferi-los). Push só com aprovação — o serviço **não faz
+  push**.
+- Relatórios e mensagens de commit em pt-BR.
+
+## Diferenças para o roteiro do Muse (adaptações honestas)
+
+- No roteiro do Muse, as 3 trilhas eram fixas da Etapa 5 da Clyro Med
+  (API FastAPI, Storage/biometria, cliente API). Aqui o **Arquiteto
+  define as 3 trilhas de cada missão** — é o que permite usar o time em
+  outros projetos.
+- O roteiro do Muse usava as funções do runtime (`agent()`,
+  `parallel()`); aqui o loop agente↔ferramentas é implementado em
+  `src/agent.js` sobre HTTP + `git` local.
+- O serviço não tem acesso ao Supabase nem à Vercel: as regras sobre
+  eles continuam no texto das regras (valem quando a missão pedir e o
+  ambiente tiver acesso provisionado), mas o serviço em si só opera no
+  repositório clonado.
+
+## O que foi verificado (e o que não foi)
+
+Verificado em 11/12/2026, sem chaves reais:
+
+- ✅ Sintaxe de todos os arquivos (`node --check`).
+- ✅ `npm test`: 11/11 testes (guardrails, resolução de provedor, `parseAction`).
+- ✅ Boot **sem** nenhuma chave: o processo recusa iniciar (saída 1) com a
+  mensagem clara listando as 3 opções de configuração.
+- ✅ Boot com variáveis falsas + `GET /health` (200, provedor e modelo certos).
+- ✅ `POST /missions` sem `mission` → 400 com mensagem clara.
+- ✅ `POST /missions` com repositório local (`file://`, `ALLOW_LOCAL_REPOS=true`):
+  missão criada (202), repositório clonado no diretório de trabalho e
+  falha registrada com erro claro na primeira chamada ao LLM
+  (`Falha de rede ao chamar o LLM ... fetch failed`), status `failed`.
+- ✅ Servidor de teste desligado após os testes (nenhum processo restante).
+
+**Não testado (sem chave real e sem deploy):**
+
+- ❌ Uma missão completa de ponta a ponta com um LLM de verdade (Groq,
+  Gemini, OpenRouter, Anthropic ou OpenAI) — o fluxo até a chamada ao
+  LLM está verificado; a execução dos agentes com um modelo real, não.
+- ❌ Chamadas reais aos provedores gratuitos (Groq/Gemini/OpenRouter).
+- ❌ Deploy no Render (o `render.yaml` segue o formato padrão do
+  Blueprint; o deploy em si não foi executado).
+- ❌ Os endpoints extras `GET /missions/:id/diff` e `/file` ao vivo
+  (código revisado, mas sem teste de ponta a ponta).
+
+Antes de usar em produção, rode uma missão de teste com a chave do Groq
+e confira o relatório.
