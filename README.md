@@ -1,9 +1,8 @@
 # Time Agêntico da Clyro — serviço standalone (Render)
 
-O time agêntico da Clyro Labs como um serviço HTTP em Node.js, para o Bruno
-usar o time em outros projetos, fora do Muse.
+O time agêntico da Clyro Labs como um serviço HTTP em Node.js, para usar o time em outros projetos.
 
-É o **mesmo time** do roteiro `time-agentico-clyro` do Muse: Arquiteto →
+É o **mesmo time** do roteiro `time-agentico-clyro` de outros ambientes: Arquiteto →
 3 engenheiros em paralelo → Revisor/QA (com uma rodada de reparo) →
 relatório final em pt-BR. Mesmos papéis, mesmas regras, mesmos contratos
 JSON de saída.
