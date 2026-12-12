@@ -5,7 +5,7 @@
 //                                (só booleanos, sem segredos; exige a
 //                                TEAM_API_KEY quando ela está ativa)
 //   GET  /missions            → lista resumida das missões
-//   POST /missions            → { mission, repo_url, branch?, llm?, llm_chain?, references?, duration_days? } → 202
+//   POST /missions            → { mission, repo_url, branch?, llm?, llm_chain?, references?, duration_days?, team_mode?, effort_level? } → 202
 //                                llm opcional = chave do cliente p/ esta missão (nunca persistida)
 //   GET  /missions/:id        → status + relatório final (pt-BR)
 //   GET  /missions/:id/diff   → git diff do trabalho (extra)
@@ -22,7 +22,7 @@ import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { loadConfig, resolveMissionLlm, resolveMissionLlmChain } from './src/config.js';
 import { validateReferences, referenceMeta } from './src/references.js';
-import { MissionStore, enqueueMission, diffText, resolveDurationDays, resolveTeamMode } from './src/missions.js';
+import { MissionStore, enqueueMission, diffText, resolveDurationDays, resolveTeamMode, resolveEffortLevel } from './src/missions.js';
 import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
 import { buildIntegrationsStatus } from './src/integrations-status.js';
@@ -145,8 +145,10 @@ const server = http.createServer(async (req, res) => {
         let references = [];
         let durationDays = null;
         let teamMode = 'full';
+        let effortLevel = 'medium';
         try {
           teamMode = resolveTeamMode(body.team_mode ?? body.mode);
+          effortLevel = resolveEffortLevel(body.effort_level ?? body.effort);
           engines = resolveMissionLlmChain(body.llm_chain);
           if (!engines.length && body.llm) engines = [resolveMissionLlm(body.llm)];
           // Último recurso opcional: motor padrão da plataforma (workspace
@@ -170,10 +172,11 @@ const server = http.createServer(async (req, res) => {
           durationDays,
           referencesMeta: referenceMeta(references),
           teamMode,
+          effortLevel,
         });
         await store.save();
         enqueueMission(store, config, record.id, engines.length ? engines : null, references);
-        return sendJson(res, 202, { id: record.id, status: 'queued', team_mode: teamMode });
+        return sendJson(res, 202, { id: record.id, status: 'queued', team_mode: teamMode, effort_level: effortLevel });
       }
 
       if (req.method === 'GET' && parts.length === 2) {

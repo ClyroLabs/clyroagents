@@ -16,7 +16,7 @@ import path from 'node:path';
 import { runAgent } from './agent.js';
 import { createTools } from './tools.js';
 import { referencesPrompt } from './references.js';
-import { teamModeInfo } from './modes.js';
+import { teamModeInfo, effortLevelInfo, combinedEstimatePct } from './modes.js';
 import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
@@ -43,9 +43,19 @@ const BUDGETS = {
   reviewer: { maxSteps: 32, maxTokens: 3584, contextChars: 80000 },
 };
 
-function budgetFor(base, maxStepsCap) {
-  return { ...base, maxSteps: Math.min(base.maxSteps, maxStepsCap) };
+// Orçamento escalado pelo nível de dedicação: prototype corta passos,
+// tokens e contexto; full amplia. O teto global maxSteps continua valendo
+// como referência do nível médio (full pode passar dele proporcionalmente).
+function budgetFor(base, maxStepsCap, effort = null) {
+  if (!effort) return { ...base, maxSteps: Math.min(base.maxSteps, maxStepsCap) };
+  return {
+    maxSteps: Math.max(4, Math.round(Math.min(base.maxSteps, maxStepsCap) * effort.stepsFactor)),
+    maxTokens: Math.max(1024, Math.round(base.maxTokens * effort.tokensFactor)),
+    contextChars: Math.max(20000, Math.round(base.contextChars * effort.contextFactor)),
+  };
 }
+
+export { budgetFor };
 
 const WORKER_ROLES = [
   'Engenheiro de Dados',
@@ -78,8 +88,9 @@ async function listTopLevel(workdir, limit = 200) {
   return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', usageTracker = null }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null }) {
   const mode = teamModeInfo(teamMode);
+  const effort = effortLevelInfo(effortLevel);
   const refsText = referencesPrompt(references);
   const deadlineText = durationDays
     ? `Prazo de referência definido pelo solicitante: ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}. Dimensione o plano e a profundidade para esse horizonte/complexidade; é referência de planejamento, não um corte automático.`
@@ -101,9 +112,9 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     }
   };
   const tracker = usageTracker || { byAgent: [], events: [] };
-  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker };
+  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker };
   const lean = mode.id !== 'full';
-  ctx.topLevel = await listTopLevel(workdir, lean ? 60 : 200);
+  ctx.topLevel = await listTopLevel(workdir, Math.max(20, Math.round((lean ? 60 : 200) * effort.repoLinesFactor)));
 
   switch (mode.id) {
     case 'planning': return runPlanning(ctx);
@@ -161,7 +172,7 @@ function usageLines(ctx) {
 }
 
 function missionHeader(ctx) {
-  const extra = [ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
+  const extra = [ctx.effort.prompt, ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
   return `Missão: ${ctx.mission}.\n\n${extra ? `${extra}\n\n` : ''}`;
 }
 
@@ -171,7 +182,7 @@ async function runFull(ctx) {
   ctx.setPhase('inspect');
   const architect = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto', workdir, onStep: ctx.onStep,
-    ...budgetFor(BUDGETS.architect, ctx.maxSteps),
+    ...budgetFor(BUDGETS.architect, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório:\n${ctx.topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
   });
@@ -188,7 +199,7 @@ async function runSingleTrack(ctx, workerRole, focus) {
   ctx.setPhase('inspect');
   const architect = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto (enxuto)', workdir: ctx.workdir, onStep: ctx.onStep,
-    ...budgetFor(BUDGETS.architectLean, ctx.maxSteps),
+    ...budgetFor(BUDGETS.architectLean, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto (enxuto) do time agêntico da Clyro. Modo econômico: planeje SOMENTE o escopo de ${focus}, em uma única trilha para um engenheiro. Leia apenas os arquivos relevantes — não explore o repositório inteiro. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nProduza as tarefas concretas de uma única trilha de ${focus}. Para cada tarefa: id, title, track, files e done_when. Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
   });
@@ -210,7 +221,9 @@ async function implementAndVerify(ctx, tracks, plan, roles, { lean = false } = {
   ctx.setPhase('verify');
   let verification = await runVerifier(ctx, workerResults);
 
-  if (!verification.passed && verification.retryable) {
+  // Rodadas de reparo pelo nível de dedicação: prototype 0 (rascunho,
+  // sem reparo), medium 1, full até 2 com verificação profunda.
+  for (let round = 0; round < ctx.effort.repairRounds && !verification.passed && verification.retryable; round += 1) {
     ctx.setPhase('repair');
     const repaired = await Promise.all(
       tracks.map((track, index) => runWorker(ctx, track, index, roles[index] || `Engenheiro ${index + 1}`, { lean, repairFeedback: verification.feedback })),
@@ -237,7 +250,7 @@ async function runDirect(ctx, { role, focus, verifyLabel }) {
   ctx.setPhase('verify');
   let verification = await runVerifier(ctx, workerResults, { light: true, label: verifyLabel });
 
-  if (!verification.passed && verification.retryable) {
+  for (let round = 0; round < ctx.effort.repairRounds && !verification.passed && verification.retryable; round += 1) {
     ctx.setPhase('repair');
     workerResults = [await runWorker(ctx, track, 0, role, { lean: true, focus, repairFeedback: verification.feedback })];
     await ctx.commit('reparo');
@@ -254,9 +267,9 @@ async function runPlanning(ctx) {
   ctx.setPhase('inspect');
   const run = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
-    ...budgetFor(BUDGETS.planner, ctx.maxSteps),
+    ...budgetFor(BUDGETS.planner, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto do time agêntico da Clyro, em modo SOMENTE PLANEJAMENTO. Produza um plano detalhado e acionável SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Leia só os arquivos relevantes. Responda em pt-BR.\n${ctx.rules}`,
-    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nEntregue o plano da missão: objetivo, abordagem, tarefas concretas em ordem (com arquivos envolvidos e critério de pronto), riscos, estimativa de esforço e o modo de execução recomendado (time completo, frontend, backend, correção rápida ou documentação). NÃO altere arquivos. Encerre com a ação finish e result no formato {"plan":"plano detalhado em markdown (pt-BR)","tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"risks":["..."],"estimate":"...","recommended_mode":"full|frontend|backend|quick-fix|docs"}.`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\n${ctx.effort.id === 'prototype' ? 'Entregue um plano enxuto e direto (passos essenciais, sem detalhamento excessivo) da missão:' : ctx.effort.id === 'full' ? 'Entregue o plano mais detalhado possível da missão, com alternativas consideradas, riscos e mitigação, critérios de aceite e estratégia de testes:' : 'Entregue o plano da missão:'} objetivo, abordagem, tarefas concretas em ordem (com arquivos envolvidos e critério de pronto), riscos, estimativa de esforço e o modo de execução recomendado (time completo, frontend, backend, correção rápida ou documentação). NÃO altere arquivos. Encerre com a ação finish e result no formato {"plan":"plano detalhado em markdown (pt-BR)","tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"risks":["..."],"estimate":"...","recommended_mode":"full|frontend|backend|quick-fix|docs"}.`,
   });
   ctx.setPhase('report');
   if (!run.finished || !run.result || typeof run.result.plan !== 'string') {
@@ -285,9 +298,9 @@ async function runReview(ctx) {
   ctx.setPhase('verify');
   const run = await runTracked(ctx, {
     llm: ctx.llm, role: 'Revisor/QA', workdir: ctx.workdir, onStep: ctx.onStep,
-    ...budgetFor(BUDGETS.reviewer, ctx.maxSteps),
+    ...budgetFor(BUDGETS.reviewer, ctx.maxSteps, ctx.effort),
     system: `Você é o Revisor/QA do time agêntico da Clyro, em modo AUDITORIA. Examine o repositório/branch e aponte problemas com evidências, SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Você pode propor correções no relatório, mas não as implemente. Responda em pt-BR.\n${ctx.rules}`,
-    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nAudite o que a missão pede (ou, sem foco específico: correção, segurança, segredos expostos, testes e consistência). Para cada achado: severidade (alta/média/baixa), arquivo, evidência e correção proposta. NÃO altere arquivos. Encerre com a ação finish e result no formato {"passed":true,"summary":"resumo da auditoria em pt-BR","findings":[{"severity":"alta|média|baixa","file":"...","evidence":"...","fix":"..."}],"blockers":[]}. "passed" é true apenas se não houver achado de severidade alta.`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\n${ctx.effort.id === 'prototype' ? 'Auditoria rápida: aponte apenas os problemas mais evidentes e graves.' : ctx.effort.id === 'full' ? 'Auditoria profunda: correção, segurança, segredos expostos, testes, desempenho, consistência e dívida técnica, com evidências.' : 'Audite o que a missão pede (ou, sem foco específico: correção, segurança, segredos expostos, testes e consistência).'} Para cada achado: severidade (alta/média/baixa), arquivo, evidência e correção proposta. NÃO altere arquivos. Encerre com a ação finish e result no formato {"passed":true,"summary":"resumo da auditoria em pt-BR","findings":[{"severity":"alta|média|baixa","file":"...","evidence":"...","fix":"..."}],"blockers":[]}. "passed" é true apenas se não houver achado de severidade alta.`,
   });
   ctx.setPhase('report');
   if (!run.finished || !run.result || typeof run.result.summary !== 'string') {
@@ -320,7 +333,7 @@ async function runWorker(ctx, track, index, role, { lean = false, focus = '', re
     llm: ctx.llm,
     role: `${role} (Trilha ${index + 1}: ${track.name})`,
     workdir: ctx.workdir, onStep: ctx.onStep,
-    ...budgetFor(lean ? BUDGETS.workerLean : BUDGETS.worker, ctx.maxSteps),
+    ...budgetFor(lean ? BUDGETS.workerLean : BUDGETS.worker, ctx.maxSteps, ctx.effort),
     system: `Você é o ${role} do time agêntico da Clyro. Trilha: ${track.name}.${focus ? ` Foco: ${focus}.` : ''} Implemente APENAS as tarefas da sua trilha, sem invadir o escopo das outras e sem fazer nada fora da missão.${lean ? ' Modo econômico: leia só os arquivos relevantes e seja direto.' : ''} Trabalhe dentro das regras do time. Responda em pt-BR.\n${ctx.rules}`,
     user: [
       missionHeader(ctx).trim(),
@@ -344,8 +357,8 @@ async function runWorker(ctx, track, index, role, { lean = false, focus = '', re
 async function runVerifier(ctx, results, { light = false, label = 'Revisor/QA' } = {}) {
   const run = await runTracked(ctx, {
     llm: ctx.llm, role: label, workdir: ctx.workdir, onStep: ctx.onStep,
-    ...budgetFor(light ? BUDGETS.verifierLight : BUDGETS.verifier, ctx.maxSteps),
-    system: `Você é o ${label} do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação.${light ? ' Verificação leve e econômica: foque no essencial — o pedido foi cumprido, arquivos existem, sem segredos, sem sair do escopo.' : ''} Responda em pt-BR.\n${ctx.rules}`,
+    ...budgetFor(light ? BUDGETS.verifierLight : BUDGETS.verifier, ctx.maxSteps, ctx.effort),
+    system: `Você é o ${label} do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação.${light || ctx.effort.id === 'prototype' ? ' Verificação leve e econômica: foque no essencial — o pedido foi cumprido, arquivos existem, sem segredos, sem sair do escopo.' : ''}${ctx.effort.id === 'full' ? ' Verificação profunda (dedicação completa): além do essencial, confira casos de borda, tratamento de erros, testes existentes rodando quando aplicável, documentação e consistência com o restante do projeto.' : ''} Responda em pt-BR.\n${ctx.rules}`,
     user: `Missão: ${ctx.mission}.\n\nResultados da implementação:\n${JSON.stringify(results, null, 2)}\n\nVerifique: (1) o que foi pedido está implementado e é consistente com o plano; (2) os arquivos criados/alterados existem; (3) nenhum segredo ou valor de .env aparece nos arquivos; (4) nenhum .env foi lido ou alterado; (5) commits locais feitos com mensagens claras; (6) nada fora do escopo foi executado, instalado, aplicado ou publicado; nenhum dado sensível foi alterado; (7) nenhum deploy foi feito, salvo se a missão pedir. Encerre com a ação finish e result no formato {"passed":true,"retryable":false,"feedback":"...","blockers":[]}. "passed" só é true se TODOS os pontos passarem. "retryable" é true quando os problemas podem ser corrigidos com uma rodada de reparo.`,
   });
   if (!run.finished || typeof run.result?.passed !== 'boolean') {
@@ -375,7 +388,8 @@ function unionFiles(results) {
 
 function modeLines(ctx) {
   return [
-    `**Modo de execução:** ${ctx.mode.label} (~${ctx.mode.estimatePct}% do consumo do time completo)`,
+    `**Modo de execução:** ${ctx.mode.label} (~${ctx.mode.estimatePct}% do consumo do time completo em nível médio)`,
+    `**Nível de dedicação:** ${ctx.effort.label} (×${ctx.effort.multiplier} — estimativa combinada ~${combinedEstimatePct(ctx.mode.id, ctx.effort.id)}%)`,
     `**Agentes que atuaram:** ${ctx.mode.agents.join(', ')}`,
   ];
 }
@@ -400,8 +414,9 @@ async function blockedReport(ctx, reason) {
     status: 'blocked',
     phase: ctx.phases.current || 'inspect',
     team_mode: ctx.mode.id,
+    effort_level: ctx.effort.id,
     agents: ctx.mode.agents,
-    estimate_pct: ctx.mode.estimatePct,
+    estimate_pct: combinedEstimatePct(ctx.mode.id, ctx.effort.id),
     files_changed: [],
     commits: ctx.commits,
     summary: reason,
@@ -480,8 +495,9 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     status,
     phase: 'report',
     team_mode: ctx.mode.id,
+    effort_level: ctx.effort.id,
     agents: ctx.mode.agents,
-    estimate_pct: ctx.mode.estimatePct,
+    estimate_pct: combinedEstimatePct(ctx.mode.id, ctx.effort.id),
     files_changed: filesChanged,
     commits: ctx.commits,
     summary: workerResults.map((r) => r.summary).join('\n'),

@@ -12,11 +12,11 @@ import { notifyMissionDone } from './notify.js';
 import { sanitizeSecrets } from './config.js';
 import { writeReferences, referenceMeta } from './references.js';
 import { createLlmChain, llmChainInfo } from './llm.js';
-import { resolveTeamMode, teamModeInfo } from './modes.js';
+import { resolveTeamMode, teamModeInfo, resolveEffortLevel, combinedEstimatePct } from './modes.js';
 import { aggregateUsage } from './usage.js';
 import { detectAnomalies } from './monitoring.js';
 
-export { resolveTeamMode };
+export { resolveTeamMode, resolveEffortLevel };
 
 export const ALLOWED_DURATION_DAYS = [1, 3, 30, 45, 60, 90, 120];
 
@@ -121,7 +121,7 @@ export class MissionStore {
     }
   }
 
-  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full' }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium' }) {
     const id = randomUUID();
     const record = {
       id,
@@ -151,6 +151,8 @@ export class MissionStore {
       references: referencesMeta || [],
       // Segmentação de agentes por natureza da missão (anti-desperdício).
       teamMode: resolveTeamMode(teamMode),
+      // Nível de dedicação (prototype/medium/full) combinado ao modo.
+      effortLevel: resolveEffortLevel(effortLevel),
       usage: null,
       updatedAt: new Date().toISOString(),
     };
@@ -180,6 +182,8 @@ export class MissionStore {
       deadlineAt: m.deadlineAt || null,
       references: m.references || [],
       teamMode: m.teamMode || 'full',
+      effortLevel: m.effortLevel || 'medium',
+      estimatePct: combinedEstimatePct(m.teamMode || 'full', m.effortLevel || 'medium'),
       // Monitoramento: usage agregado (sem chaves), motor e anomalias.
       usage: m.usage || (m.report && m.report.usage) || null,
       llm: m.llm ? { provider: m.llm.provider || null, model: m.llm.model || null, chain: m.llm.chain || undefined } : null,
@@ -283,6 +287,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
     usageTracker,
     llm,
     teamMode: record.teamMode || 'full',
+    effortLevel: record.effortLevel || 'medium',
     mission: record.mission,
     references: refsMeta,
     durationDays: record.durationDays || null,

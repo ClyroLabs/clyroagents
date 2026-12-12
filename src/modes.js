@@ -97,3 +97,68 @@ export function suggestTeamMode(missionText) {
   }
   return DEFAULT_TEAM_MODE;
 }
+
+// Níveis de dedicação/esforço (dosagem proporcional de força):
+// combinam com o team_mode — quem executa × com que profundidade.
+// Multiplicador sobre a estimativa do modo (medium = referência atual).
+export const EFFORT_LEVELS = {
+  prototype: {
+    id: 'prototype',
+    label: 'Prototipal',
+    multiplier: 0.45,
+    stepsFactor: 0.55,
+    tokensFactor: 0.6,
+    contextFactor: 0.5,
+    repoLinesFactor: 0.5,
+    repairRounds: 0,
+    description: 'Rascunho funcional rápido: solução mínima viável, sem refatorações amplas nem rodada de reparo.',
+    prompt: 'NÍVEL DE DEDICAÇÃO: PROTOTIPAL. Entregue a solução mínima viável e funcional, pelo caminho mais curto e seguro. Sem refatorações amplas, sem polimento extra, sem testes extensos — só o essencial para validar a ideia. Seja direto e econômico: leia apenas o indispensável.',
+  },
+  medium: {
+    id: 'medium',
+    label: 'Médio',
+    multiplier: 1,
+    stepsFactor: 1,
+    tokensFactor: 1,
+    contextFactor: 1,
+    repoLinesFactor: 1,
+    repairRounds: 1,
+    description: 'Equilíbrio padrão: implementação completa do escopo, verificação e uma rodada de reparo se preciso.',
+    prompt: 'NÍVEL DE DEDICAÇÃO: MÉDIO. Implemente o escopo completo com qualidade equilibrada: código consistente com o projeto, verificação do essencial e documentação breve do que foi feito.',
+  },
+  full: {
+    id: 'full',
+    label: 'Completo',
+    multiplier: 1.75,
+    stepsFactor: 1.5,
+    tokensFactor: 1.5,
+    contextFactor: 1.6,
+    repoLinesFactor: 1.5,
+    repairRounds: 2,
+    description: 'Máxima dedicação: testes, casos de borda, documentação e até duas rodadas de reparo com verificação profunda.',
+    prompt: 'NÍVEL DE DEDICAÇÃO: COMPLETO. Dedicação máxima: cubra casos de borda e erros, escreva/atualize testes quando houver suíte, documente decisões e deixe o trabalho pronto para produção. Verifique com profundidade antes de encerrar.',
+  },
+};
+
+export const DEFAULT_EFFORT_LEVEL = 'medium';
+
+export function resolveEffortLevel(input) {
+  if (input === undefined || input === null || input === '') return DEFAULT_EFFORT_LEVEL;
+  const id = String(input).trim().toLowerCase();
+  if (!Object.hasOwn(EFFORT_LEVELS, id)) {
+    throw new Error(`Campo effort_level inválido: use ${Object.keys(EFFORT_LEVELS).join(', ')}.`);
+  }
+  return id;
+}
+
+export function effortLevelInfo(input) {
+  return EFFORT_LEVELS[resolveEffortLevel(input)];
+}
+
+// Estimativa combinada: team_mode × dedicação, relativa ao time
+// completo em nível médio (= 100%). Ex.: planning+prototype ≈ 7%;
+// full+full ≈ 175% (dedicação máxima custa mais que o padrão).
+export function combinedEstimatePct(teamMode, effortLevel) {
+  const pct = teamModeInfo(teamMode).estimatePct * effortLevelInfo(effortLevel).multiplier;
+  return Math.max(1, Math.round(pct));
+}
