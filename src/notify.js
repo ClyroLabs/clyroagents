@@ -26,8 +26,14 @@ function excerpt(text, max = 120) {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
+export function missionOutcome(record) {
+  if (record.status === 'completed' || record.status === 'done') return 'concluída';
+  if (record.status === 'blocked') return 'bloqueada na verificação';
+  return 'falhou';
+}
+
 export function missionDoneText(record) {
-  const ok = record.status === 'done';
+  const ok = missionOutcome(record) === 'concluída';
   const lines = [
     ok ? '✅ Time agêntico terminou a missão' : '❌ A missão do time agêntico falhou',
     `Missão: ${excerpt(record.mission)}`,
@@ -51,7 +57,7 @@ export function buildWhatsAppPayload(notify, record) {
           {
             type: 'body',
             parameters: [
-              { type: 'text', text: record.status === 'done' ? 'concluída' : 'falhou' },
+              { type: 'text', text: missionOutcome(record) },
               { type: 'text', text: excerpt(record.mission) },
             ],
           },
@@ -80,7 +86,7 @@ export function notifyEnabled(notify) {
 // Nunca lança: falha de notificação não pode derrubar a fila de missões.
 export async function notifyMissionDone(config, record, fetchImpl = fetch) {
   const notify = config?.notify;
-  if (!notifyEnabled(notify)) return { sent: false, reason: 'desativado' };
+  if (!notifyEnabled(notify)) { console.error('[notify] WhatsApp desativado: faltam WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID ou NOTIFY_WHATSAPP_TO.'); return { sent: false, reason: 'desativado' }; }
   try {
     const url = `https://graph.facebook.com/${GRAPH_VERSION}/${notify.whatsappPhoneNumberId}/messages`;
     const res = await fetchImpl(url, {
@@ -97,7 +103,10 @@ export async function notifyMissionDone(config, record, fetchImpl = fetch) {
       console.error(`[notify] WhatsApp respondeu HTTP ${res.status}: ${text}`);
       return { sent: false, reason: `http-${res.status}` };
     }
-    return { sent: true };
+    const data = await res.json().catch(() => ({}));
+    const wamid = data?.messages?.[0]?.id || '';
+    console.log(`[notify] WhatsApp aceito pela Meta (missão ${record.id || '?'}, template ${notify.whatsappTemplate || 'texto livre'}${wamid ? `, wamid ${wamid}` : ''}).`);
+    return { sent: true, wamid };
   } catch (err) {
     console.error(`[notify] Falha ao notificar por WhatsApp: ${err.message}`);
     return { sent: false, reason: 'rede' };

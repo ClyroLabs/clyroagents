@@ -6,7 +6,7 @@ const record = {
   id: 'missao-1',
   mission: 'Crie um arquivo TESTE.md na raiz do repositório.',
   repo_url: 'https://github.com/ClyroLabs/clyroagents',
-  status: 'done',
+  status: 'completed',
   error: null,
 };
 
@@ -61,9 +61,9 @@ test('envio usa a Graph API com o token e nunca vaza em erro', async () => {
   let seen = null;
   const res = await notifyMissionDone({ notify }, record, async (url, options) => {
     seen = { url, options };
-    return { ok: true, status: 200, text: async () => '{}' };
+    return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'wamid.TESTE' }] }), text: async () => '{}' };
   });
-  assert.deepEqual(res, { sent: true });
+  assert.equal(res.sent, true);
   assert.match(seen.url, /graph\.facebook\.com\/v21\.0\/123456\/messages/);
   assert.equal(seen.options.headers.Authorization, 'Bearer token-de-teste');
 });
@@ -77,4 +77,12 @@ test('falha da API ou de rede não lança exceção', async () => {
     throw new Error('rede caiu');
   });
   assert.deepEqual(netFail, { sent: false, reason: 'rede' });
+});
+
+test('status reais completed/blocked/failed mapeiam certo no template', () => {
+  const tpl = { ...notify, whatsappTemplate: 'missao_terminada' };
+  const p = (status) => buildWhatsAppPayload(tpl, { ...record, status }).template.components[0].parameters[0].text;
+  assert.equal(p('completed'), 'concluída');
+  assert.equal(p('blocked'), 'bloqueada na verificação');
+  assert.equal(p('failed'), 'falhou');
 });
