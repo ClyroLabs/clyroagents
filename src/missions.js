@@ -13,8 +13,9 @@ import { sanitizeSecrets } from './config.js';
 import { writeReferences, referenceMeta } from './references.js';
 import { createLlmChain, llmChainInfo } from './llm.js';
 import { resolveTeamMode, teamModeInfo, resolveEffortLevel, combinedEstimatePct } from './modes.js';
-import { aggregateUsage } from './usage.js';
+import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 import { detectAnomalies } from './monitoring.js';
+import { extractLearnings, containsSecret, MEMORY_TYPE_LABELS } from './memory.js';
 
 export { resolveTeamMode, resolveEffortLevel };
 
@@ -121,7 +122,7 @@ export class MissionStore {
     }
   }
 
-  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium' }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [] }) {
     const id = randomUUID();
     const record = {
       id,
@@ -153,6 +154,11 @@ export class MissionStore {
       teamMode: resolveTeamMode(teamMode),
       // Nível de dedicação (prototype/medium/full) combinado ao modo.
       effortLevel: resolveEffortLevel(effortLevel),
+      // Memória do projeto: SÓ metadados. O conteúdo das memórias enviadas
+      // vive na closure da fila e nunca entra no registro/Supabase.
+      memoryEnabled: memoryEnabled !== false,
+      memoryUsedCount: memoryEnabled === false ? 0 : Math.max(0, Math.floor(Number(memoryUsedCount) || 0)),
+      memoryTypes: memoryEnabled === false ? [] : [...new Set(Array.isArray(memoryTypes) ? memoryTypes : [])],
       usage: null,
       updatedAt: new Date().toISOString(),
     };
@@ -183,6 +189,10 @@ export class MissionStore {
       references: m.references || [],
       teamMode: m.teamMode || 'full',
       effortLevel: m.effortLevel || 'medium',
+      // Missões antigas (antes da memória): null = desconhecido.
+      memoryEnabled: m.memoryEnabled ?? null,
+      memoryUsedCount: m.memoryUsedCount ?? 0,
+      memoryTypes: m.memoryTypes || [],
       estimatePct: combinedEstimatePct(m.teamMode || 'full', m.effortLevel || 'medium'),
       // Monitoramento: usage agregado (sem chaves), motor e anomalias.
       usage: m.usage || (m.report && m.report.usage) || null,
@@ -242,15 +252,21 @@ export async function diffText(workdir, baseSha) {
 // várias missões com 3 agentes em paralelo ao mesmo tempo).
 let queue = Promise.resolve();
 
-// llmEngines (chaves do cliente, cadeia de fallback) e references
-// (conteúdo dos arquivos) vivem só nesta closure em memória: não vão
-// para o registro, o disco, o Supabase nem o relatório.
-export function enqueueMission(store, config, id, llmEngines = null, references = []) {
-  queue = queue.then(() => executeMission(store, config, id, llmEngines, references)).catch(() => {});
+// llmEngines (chaves do cliente, cadeia de fallback), references
+// (conteúdo dos arquivos) e projectMemory ({enabled, memories} já
+// selecionadas) vivem só nesta closure em memória: não vão para o
+// registro, o disco nem o Supabase. Do relatório só saem os learnings
+// novos extraídos ao fim (para o painel salvar na memória do projeto).
+export function enqueueMission(store, config, id, llmEngines = null, references = [], projectMemory = null) {
+  queue = queue.then(() => executeMission(store, config, id, llmEngines, references, projectMemory)).catch(() => {});
   return queue;
 }
 
-async function executeMission(store, config, id, llmEngines = null, references = []) {
+async function executeMission(store, config, id, llmEngines = null, references = [], projectMemory = null) {
+  const memoryEnabled = !projectMemory || projectMemory.enabled !== false;
+  const projectMemories = memoryEnabled && Array.isArray(projectMemory?.memories)
+    ? projectMemory.memories
+    : [];
   const engines = Array.isArray(llmEngines) ? llmEngines : (llmEngines ? [llmEngines] : []);
   const secrets = engines.map((e) => e.apiKey).filter(Boolean);
   const llm = engines.length ? createLlmChain(engines) : config.llm;
@@ -289,6 +305,9 @@ async function executeMission(store, config, id, llmEngines = null, references =
     teamMode: record.teamMode || 'full',
     effortLevel: record.effortLevel || 'medium',
     mission: record.mission,
+    projectMemories,
+    memoryEnabled,
+    repoUrl: record.repo_url,
     references: refsMeta,
     durationDays: record.durationDays || null,
     deadlineAt: record.deadlineAt || null,
@@ -314,6 +333,59 @@ async function executeMission(store, config, id, llmEngines = null, references =
     await gitIn(record.workdir, ['reset', '--hard', record.baseSha]).catch(() => {});
     await gitIn(record.workdir, ['clean', '-fd', '-e', '.strata-referencias']).catch(() => {});
   }
+
+  // Memória do projeto — extração de aprendizados. Só em missão com
+  // relatório (completed ou blocked; failed/clone já retornaram acima) e
+  // só com o toggle ligado. Planning/review também extraem (decisões).
+  // Nunca derruba a missão: extractLearnings devolve [] em qualquer falha.
+  const usedCount = report.project_memory?.used_count ?? (memoryEnabled ? projectMemories.length : 0);
+  let learnings = [];
+  if (memoryEnabled) {
+    const diffSummary = await diffText(record.workdir, record.baseSha)
+      .then((d) => sanitizeSecrets(d, secrets).slice(0, 8000))
+      .catch(() => '');
+    const extractionUsage = { role: 'Memória do projeto', ...emptyUsage(), providers: [] };
+    learnings = await extractLearnings({
+      llm,
+      mission: record.mission,
+      reportText: sanitizeSecrets(report.report_text || report.summary || '', secrets),
+      diffSummary: diffSummary.startsWith('(sem alterações') ? '' : diffSummary,
+      effortLevel: record.effortLevel || 'medium',
+      teamMode: record.teamMode || 'full',
+      repoUrl: record.repo_url,
+      existingContents: projectMemories.map((m) => m.content),
+      onUsage: (u) => {
+        addUsage(extractionUsage, u);
+        const k = `${u.provider || '?'}/${u.model || '?'}`;
+        if (!extractionUsage.providers.includes(k)) extractionUsage.providers.push(k);
+      },
+      onEvent: (e) => usageTracker.events.push({ role: 'Memória do projeto', ...e }),
+    });
+    if (extractionUsage.calls) usageTracker.byAgent.push(extractionUsage);
+    // Sanitização final: nenhuma chave da missão nem padrão de segredo
+    // pode sair num aprendizado (o filtro de extractLearnings já barrou;
+    // aqui é defesa em profundidade com as chaves reais da missão).
+    learnings = learnings
+      .map((l) => ({ ...l, content: sanitizeSecrets(l.content, secrets) }))
+      .filter((l) => l.content && !containsSecret(l.content));
+    report.usage = aggregateUsage(usageTracker.byAgent, usageTracker.events);
+    if (report.report_text) {
+      const lines = ['', '## Memória do projeto', '',
+        `- ${usedCount} memória(s) utilizada(s) nesta missão.`];
+      if (learnings.length) {
+        lines.push(`- ${learnings.length} aprendizado(s) novo(s) extraído(s) para a memória do projeto:`);
+        for (const l of learnings) lines.push(`  - [${MEMORY_TYPE_LABELS[l.type] || l.type}] ${l.content}`);
+      } else {
+        lines.push('- Nenhum aprendizado novo extraído.');
+      }
+      report.report_text += `\n${lines.join('\n')}\n`;
+    }
+  }
+  report.project_memory = {
+    enabled: memoryEnabled,
+    used_count: memoryEnabled ? usedCount : 0,
+    learnings: memoryEnabled ? learnings : [],
+  };
 
   const chainInfo = llmChainInfo(llm);
   if (chainInfo) {

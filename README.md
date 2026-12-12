@@ -32,6 +32,7 @@ linha de comando). Arquivos:
 | `src/agent.js` | Loop agente: LLM ↔ ferramentas até `finish` |
 | `src/team.js` | Orquestração das 4 fases + prompts + relatório |
 | `src/missions.js` | Fila, clone, commits, armazenamento das missões |
+| `src/memory.js` | Memória do projeto: validação, seleção, prompt e extração de aprendizados |
 | `render.yaml` | Serviço web no Render (Node 20) |
 | `test/` | Testes (`npm test`, sem chaves) |
 
@@ -327,3 +328,86 @@ Provedores: `groq`, `gemini`, `openrouter` (gratuitos), `openai`,
 `base_url` + `model`). `base_url` precisa ser https pública — localhost e
 IPs privados são recusados (anti-SSRF; resolução DNS de domínio público
 para IP privado não é verificada). Sem `llm`, vale o provedor do ambiente.
+
+## Memória do projeto (Strata AI)
+
+O time lembra do projeto entre missões sem o serviço guardar memória: quem
+persiste é o **painel** (tabela própria no Supabase dele, isolada por
+workspace). Em cada missão o painel seleciona as memórias relevantes e
+envia no `POST /missions`; ao fim, o serviço devolve aprendizados novos no
+relatório para o painel salvar (ou descartar).
+
+### Enviar memórias
+
+```json
+{ "mission": "...", "repo_url": "https://github.com/ClyroLabs/clyromed.git",
+  "project_memory": {
+    "enabled": true,
+    "memories": [
+      { "type": "convention", "content": "Commits e relatórios sempre em pt-BR",
+        "repo_url": "https://github.com/ClyroLabs/clyromed" },
+      { "type": "decision", "content": "Stack: Next.js + FastAPI + Supabase" }
+    ]
+  } }
+```
+
+- Formas aceitas: `project_memory: { enabled?, memories }`, `memories`
+  direto (lista) ou `project_memory: true/false` (só o toggle). Sem o
+  campo, `enabled` vale `true` e nenhuma memória é injetada.
+- **Máximo de 8 memórias por missão** (acima disso, 400 com erro claro —
+  o painel seleciona antes de enviar). Cada item:
+  `{ type: "convention" | "architecture" | "decision" | "lesson",
+     content: "frase curta, até 500 caracteres", repo_url?: "..." }`
+  (`created_at`/`id` opcionais ajudam a priorizar recentes).
+- Itens inválidos ou com padrão de segredo (chave/token/senha/JWT) são
+  **descartados em silêncio** — memória ruim nunca derruba a missão. Tipo
+  errado do contêiner (`project_memory` string, `enabled` não-booleano,
+  `memories` não-lista) é 400.
+- Seleção final no serviço: só memórias do **mesmo repositório** (URL
+  normalizada — https/git@/www/`.git`/caixa equivalem; memória sem
+  `repo_url` é do workspace e entra), ordenadas por relevância textual com
+  a missão e recência, teto de ~4.000 caracteres no prompt.
+- Injeção via cabeçalho da missão: Arquiteto, engenheiros, planejamento e
+  revisão recebem; o verificador, não.
+- **Toggle desligado** (`enabled: false`): nada é injetado e nada é
+  extraído.
+- O **conteúdo enviado nunca persiste** no serviço: vive só na closure da
+  fila (como referências e chaves). No registro da missão ficam só
+  `memoryEnabled`, `memoryUsedCount` e `memoryTypes`.
+- A resposta 202 ecoa `project_memory: { enabled, used_count }` com
+  quantas memórias entraram de fato.
+
+### Receber aprendizados
+
+Ao concluir com relatório (`completed` ou `blocked` — nunca em falha de
+clone/execução) e com o toggle ligado, o serviço faz **1 chamada enxuta**
+de LLM (saída de 512/768/1024 tokens conforme a dedicação
+prototype/medium/full) sobre o relatório + resumo do diff e extrai de 3 a
+7 aprendizados duráveis (planejamento/revisão extraem decisões). O consumo
+entra no `usage` como agente `Memória do projeto`. Falha na extração nunca
+derruba a missão — `learnings` volta vazio.
+
+`GET /missions/:id` → `report.project_memory`:
+
+```json
+{ "enabled": true, "used_count": 2,
+  "learnings": [
+    { "type": "architecture", "content": "API clínica em FastAPI com JWT nas rotas",
+      "repo_url": "github.com/clyrolabs/clyromed" }
+  ] }
+```
+
+Aprendizados vêm filtrados (sem segredos, sem duplicar as memórias
+enviadas) e com `repo_url` normalizado para o painel associar ao projeto.
+O relatório em texto registra quantas memórias foram usadas e lista os
+aprendizados novos.
+
+### Migração futura (pgvector)
+
+Hoje a seleção é textual (palavras + recência) sobre as ≤8 memórias que o
+painel envia. Quando o volume justificar, o painel pode migrar para uma
+tabela `project_memory` com **pgvector** no Supabase dele (embedding por
+memória, filtro por `workspace_id` + `repo_url` normalizado, top-k por
+similaridade semântica). O contrato com o serviço não muda: continuam
+chegando ≤8 itens por missão e saindo `learnings` no relatório — só a
+origem da seleção muda.

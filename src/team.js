@@ -18,6 +18,7 @@ import { createTools } from './tools.js';
 import { referencesPrompt } from './references.js';
 import { teamModeInfo, effortLevelInfo, combinedEstimatePct } from './modes.js';
 import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
+import { selectProjectMemories, memoryPrompt } from './memory.js';
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
 - Supabase: o time pode ler, editar e gravar, e aprovar mudanças em produção, DESDE QUE não altere nem viole dados sensíveis (documentos pessoais, senhas ou dados sem autorização). Acesso a dados sensíveis só com aprovação do Bruno antes.
@@ -88,10 +89,18 @@ async function listTopLevel(workdir, limit = 200) {
   return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null, projectMemories = [], memoryEnabled = true, repoUrl = '' }) {
   const mode = teamModeInfo(teamMode);
   const effort = effortLevelInfo(effortLevel);
   const refsText = referencesPrompt(references);
+  // Memória do projeto: toggle desligado = nada entra no prompt. Ligado,
+  // seleção defensiva (mesmo repo, relevância, teto) mesmo que quem chamou
+  // já tenha selecionado — conteúdo nunca vai para o relatório, só a contagem.
+  const memoryOn = memoryEnabled !== false;
+  const selectedMemories = memoryOn
+    ? selectProjectMemories(projectMemories, repoUrl, mission)
+    : [];
+  const memoryText = memoryOn ? memoryPrompt(selectedMemories) : '';
   const deadlineText = durationDays
     ? `Prazo de referência definido pelo solicitante: ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}. Dimensione o plano e a profundidade para esse horizonte/complexidade; é referência de planejamento, não um corte automático.`
     : '';
@@ -112,7 +121,7 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     }
   };
   const tracker = usageTracker || { byAgent: [], events: [] };
-  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker };
+  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker, memoryEnabled: memoryOn, projectMemories: selectedMemories, memoryText };
   const lean = mode.id !== 'full';
   ctx.topLevel = await listTopLevel(workdir, Math.max(20, Math.round((lean ? 60 : 200) * effort.repoLinesFactor)));
 
@@ -171,9 +180,28 @@ function usageLines(ctx) {
   return lines;
 }
 
+// Cabeçalho comum de Arquiteto, engenheiros, planejamento e revisão —
+// é por aqui que a memória do projeto entra no prompt. O verificador
+// (runVerifier) monta o próprio prompt sem o header: não precisa da memória.
 function missionHeader(ctx) {
-  const extra = [ctx.effort.prompt, ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
+  const extra = [ctx.effort.prompt, ctx.memoryText, ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
   return `Missão: ${ctx.mission}.\n\n${extra ? `${extra}\n\n` : ''}`;
+}
+
+function memoryLine(ctx) {
+  if (!ctx.memoryEnabled) return '**Memória do projeto:** desativada nesta missão';
+  const n = ctx.projectMemories.length;
+  return `**Memória do projeto:** ${n} memória(s) utilizada(s)`;
+}
+
+// Estrutura que o painel consome; learnings são preenchidos depois, na
+// extração em src/missions.js (aqui a missão ainda não terminou de fato).
+function projectMemoryReport(ctx) {
+  return {
+    enabled: ctx.memoryEnabled,
+    used_count: ctx.memoryEnabled ? ctx.projectMemories.length : 0,
+    learnings: [],
+  };
 }
 
 // ---------- full: Arquiteto → 3 engenheiros → Revisor/QA ----------
@@ -402,6 +430,7 @@ async function blockedReport(ctx, reason) {
     `**Missão:** ${ctx.mission}`,
     `**Status:** bloqueada`,
     ...modeLines(ctx),
+    memoryLine(ctx),
     `**Motivo:** ${reason}`,
     `**Início:** ${ctx.startedAt}`,
     `**Fim:** ${finishedAt}`,
@@ -422,6 +451,7 @@ async function blockedReport(ctx, reason) {
     summary: reason,
     blockers: [reason],
     verification: null,
+    project_memory: projectMemoryReport(ctx),
     startedAt: ctx.startedAt,
     finishedAt,
     usage: usageSummary(ctx),
@@ -453,6 +483,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     `**Missão:** ${ctx.mission}`,
     `**Status:** ${status === 'completed' ? 'concluída — verificação aprovada' : 'bloqueada — verificação reprovada'}`,
     ...modeLines(ctx),
+    memoryLine(ctx),
     `**Início:** ${ctx.startedAt}`,
     `**Fim:** ${finishedAt}`,
     ...(ctx.durationDays ? [`**Prazo de referência:** ${ctx.durationDays === 1 ? '24 horas' : `${ctx.durationDays} dias`}${ctx.deadlineAt ? ` (até ${ctx.deadlineAt})` : ''}`] : []),
@@ -505,6 +536,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     verification,
     plan,
     references: ctx.references,
+    project_memory: projectMemoryReport(ctx),
     durationDays: ctx.durationDays,
     deadlineAt: ctx.deadlineAt,
     startedAt: ctx.startedAt,
