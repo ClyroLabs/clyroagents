@@ -29,7 +29,17 @@ function retryDelayMs(status, text, attempt) {
   return 2000 * attempt;
 }
 
-async function postJson(url, headers, body, secret = '') {
+// Erros dos quais vale trocar de motor (fallback): limite/quota, chave
+// recusada, modelo inexistente, falha do provedor ou de rede.
+export function isRecoverableLlmError(err) {
+  const status = err && err.status;
+  if ([401, 402, 403, 404, 408, 429].includes(status)) return true;
+  if (typeof status === 'number' && status >= 500) return true;
+  const msg = String((err && err.message) || err || '');
+  return /rate limit|quota|limite|too many requests|insufficient|overloaded|sem conteúdo|falha de rede/i.test(msg);
+}
+
+async function postJson(url, headers, body, secret = '', opts = {}) {
   const clean = (t) => (secret ? String(t).split(secret).join('[chave omitida]') : String(t));
   let lastError;
   for (let attempt = 1; attempt <= 8; attempt += 1) {
@@ -43,7 +53,8 @@ async function postJson(url, headers, body, secret = '') {
       });
     } catch (err) {
       lastError = new Error(clean(`Falha de rede ao chamar o LLM (${url}): ${err.message}`));
-      if (attempt < 3) {
+      lastError.network = true;
+      if (attempt < (opts.maxNetworkAttempts || 3)) {
         await sleep(2000 * attempt);
         continue;
       }
@@ -52,10 +63,16 @@ async function postJson(url, headers, body, secret = '') {
     if (res.ok) return res.json();
     const text = (await res.text().catch(() => '')).slice(0, 500);
     lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
+    lastError.status = res.status;
     // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado.
-    const maxAttempts = res.status === 429 ? 8 : 3;
+    // Com cadeia de fallback (opts.quickFail), poucas tentativas curtas e
+    // troca de motor em vez de esperar a janela inteira.
+    const maxAttempts = res.status === 429
+      ? (opts.max429Attempts || 8)
+      : (opts.maxOtherAttempts || 3);
     if (isRetryableStatus(res.status) && attempt < maxAttempts) {
-      await sleep(retryDelayMs(res.status, text, attempt));
+      const delay = retryDelayMs(res.status, text, attempt);
+      await sleep(opts.quickFail ? Math.min(delay, 15000) : delay);
       continue;
     }
     throw lastError;
@@ -63,7 +80,7 @@ async function postJson(url, headers, body, secret = '') {
   throw lastError;
 }
 
-async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 }) {
+async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 }, opts = {}) {
   const url = `${llm.baseUrl.replace(/\/$/, '')}/chat/completions`;
   // Modelos de raciocínio (ex.: gpt-oss) às vezes devolvem `content` vazio
   // (quirk conhecido de parsing no lado do provedor). Reduzir o esforço de
@@ -77,7 +94,8 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
   let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
   // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
   // parâmetros a partir da 3ª tentativa costuma destravar.
-  for (let attempt = 1; attempt <= 5; attempt += 1) {
+  const maxEmptyAttempts = opts.quickFail ? 2 : 5;
+  for (let attempt = 1; attempt <= maxEmptyAttempts; attempt += 1) {
     const vary = attempt >= 3;
     const data = await postJson(
       url,
@@ -90,6 +108,7 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
         ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
       },
       llm.apiKey,
+      opts,
     );
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
@@ -106,17 +125,18 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 })
     lastError = new Error(
       `Resposta do LLM sem conteúdo de texto (chat/completions, finish_reason=${choice?.finish_reason || '?'}, reasoning=não).`,
     );
-    if (attempt < 5) await sleep(3000 * attempt);
+    if (attempt < maxEmptyAttempts) await sleep(3000 * attempt);
   }
   throw lastError;
 }
 
-async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }) {
+async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }, opts = {}) {
   const data = await postJson(
     'https://api.anthropic.com/v1/messages',
     { 'x-api-key': llm.apiKey, 'anthropic-version': '2023-06-01' },
     { model: llm.model, max_tokens: maxTokens, system, messages, temperature: 0.2 },
     llm.apiKey,
+    opts,
   );
   const text = (data?.content || [])
     .filter((block) => block.type === 'text')
@@ -128,12 +148,67 @@ async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }) {
   return text;
 }
 
-// llm: { provider, baseUrl, apiKey, model } (ver src/config.js).
+// llm: { provider, baseUrl, apiKey, model } (ver src/config.js) OU
+// { chain: [llm, llm, ...] } para alternância automática de motor:
+// se o motor ativo atingir limite/quota ou falhar de forma recuperável,
+// o próximo da cadeia assume e a missão continua. O estado (_active,
+// _switches) vive no objeto, compartilhado pelos agentes em paralelo;
+// chaves nunca aparecem em _switches nem em erros.
+export function createLlmChain(engines) {
+  return {
+    chain: engines,
+    _active: 0,
+    _switches: [],
+    get provider() { return this.chain[this._active]?.provider; },
+    get model() { return this.chain[this._active]?.model; },
+  };
+}
+
+export function llmChainInfo(llm) {
+  if (!llm || !Array.isArray(llm.chain)) return null;
+  return {
+    engines: llm.chain.map((e) => ({
+      provider: e.providerKey || e.provider, model: e.model,
+    })),
+    active_index: llm._active,
+    switches: llm._switches.map((sw) => ({ ...sw })),
+  };
+}
+
+async function chatSingle(llm, args, opts) {
+  if (llm.provider === 'anthropic') return chatAnthropic(llm, args, opts);
+  return chatOpenAiCompatible(llm, args, opts);
+}
+
 // messages: [{ role: 'user' | 'assistant', content: string }] — alternados,
 // começando com 'user'. O system prompt vai separado.
 export async function chat(llm, { system, messages, maxTokens }) {
-  if (llm.provider === 'anthropic') {
-    return chatAnthropic(llm, { system, messages, maxTokens });
+  const args = { system, messages, maxTokens };
+  if (!llm || !Array.isArray(llm.chain) || llm.chain.length <= 1) {
+    const single = llm && Array.isArray(llm.chain) ? llm.chain[0] : llm;
+    return chatSingle(single, args, {});
   }
-  return chatOpenAiCompatible(llm, { system, messages, maxTokens });
+  const opts = { quickFail: true, max429Attempts: 2, maxOtherAttempts: 2, maxNetworkAttempts: 2 };
+  for (;;) {
+    const index = llm._active;
+    const engine = llm.chain[index];
+    try {
+      return await chatSingle(engine, args, opts);
+    } catch (err) {
+      const hasNext = index < llm.chain.length - 1;
+      if (!hasNext || !isRecoverableLlmError(err)) throw err;
+      if (llm._active === index) {
+        llm._active = index + 1;
+        const next = llm.chain[llm._active];
+        llm._switches.push({
+          from: `${engine.providerKey || engine.provider}/${engine.model}`,
+          to: `${next.providerKey || next.provider}/${next.model}`,
+          reason: err.status ? `HTTP ${err.status}` : 'falha recuperável',
+          at: new Date().toISOString(),
+        });
+        console.log(`Fallback de LLM: ${engine.providerKey || engine.provider} -> ${next.providerKey || next.provider} (${err.status ? 'HTTP ' + err.status : 'falha recuperável'}).`);
+      }
+      // Outro agente já trocou o motor: tenta de novo com o novo ativo.
+    }
+  }
 }

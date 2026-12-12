@@ -2,7 +2,7 @@
 //
 //   GET  /health              → { status: 'ok', provider, model }
 //   GET  /missions            → lista resumida das missões
-//   POST /missions            → { mission, repo_url, branch?, llm? } → 202 { id, status }
+//   POST /missions            → { mission, repo_url, branch?, llm?, llm_chain?, references?, duration_days? } → 202
 //                                llm opcional = chave do cliente p/ esta missão (nunca persistida)
 //   GET  /missions/:id        → status + relatório final (pt-BR)
 //   GET  /missions/:id/diff   → git diff do trabalho (extra)
@@ -17,8 +17,9 @@
 
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { loadConfig, resolveMissionLlm } from './src/config.js';
-import { MissionStore, enqueueMission, diffText } from './src/missions.js';
+import { loadConfig, resolveMissionLlm, resolveMissionLlmChain } from './src/config.js';
+import { validateReferences, referenceMeta } from './src/references.js';
+import { MissionStore, enqueueMission, diffText, resolveDurationDays } from './src/missions.js';
 import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
 import fs from 'node:fs/promises';
@@ -35,6 +36,8 @@ const store = new MissionStore(config.dataDir, config.supabase);
 await store.load();
 
 const MAX_BODY_BYTES = 100 * 1024;
+// POST /missions aceita arquivos de referência em base64 (até 25 MB no total).
+const MAX_MISSION_BODY_BYTES = 40 * 1024 * 1024;
 
 // CORS: o painel do time (hospedado no Vercel) chama esta API do navegador.
 // Sem estes headers o navegador bloqueia as chamadas. A chave TEAM_API_KEY
@@ -68,12 +71,12 @@ function authorized(req) {
   }
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new Error('Corpo da requisição grande demais (máx. 100 KB).');
+    if (size > maxBytes) throw new Error(`Corpo da requisição grande demais (máx. ${Math.round(maxBytes / 1024 / 1024)} MB).`);
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -86,7 +89,10 @@ function publicMission(record) {
   const { workdir, ...rest } = record;
   // Defesa em profundidade: a chave do cliente nunca sai pela API.
   if (rest.llm && typeof rest.llm === 'object') {
-    rest.llm = { provider: rest.llm.provider || null, model: rest.llm.model || null };
+    rest.llm = {
+      provider: rest.llm.provider || null, model: rest.llm.model || null,
+      chain: Array.isArray(rest.llm.chain) ? rest.llm.chain : undefined,
+    };
   }
   return rest;
 }
@@ -114,7 +120,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && parts.length === 1) {
         let body;
         try {
-          body = await readBody(req);
+          body = await readBody(req, MAX_MISSION_BODY_BYTES);
         } catch (err) {
           return sendJson(res, 400, { error: `Corpo inválido: ${err.message}` });
         }
@@ -126,20 +132,35 @@ const server = http.createServer(async (req, res) => {
         if (branch && !/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/.test(branch)) {
           return sendJson(res, 400, { error: 'Campo branch inválido.' });
         }
-        let llmOverride = null;
+        let engines = [];
+        let references = [];
+        let durationDays = null;
         try {
-          llmOverride = resolveMissionLlm(body.llm);
+          engines = resolveMissionLlmChain(body.llm_chain);
+          if (!engines.length && body.llm) engines = [resolveMissionLlm(body.llm)];
+          // Último recurso opcional: motor padrão da plataforma (workspace
+          // legado/Clyro). A chave do ambiente nunca sai do servidor.
+          if (body.llm_platform_fallback === true && engines.length) {
+            engines = [...engines, { ...config.llm, providerKey: 'plataforma' }];
+          }
+          references = validateReferences(body.references);
+          durationDays = resolveDurationDays(body.duration_days);
         } catch (err) {
           return sendJson(res, 400, { error: err.message });
         }
         const record = store.create({
           mission, repo_url: repoUrl, branch,
-          llmMeta: llmOverride
-            ? { provider: llmOverride.providerKey, model: llmOverride.model }
+          llmMeta: engines.length
+            ? {
+                provider: engines[0].providerKey, model: engines[0].model,
+                chain: engines.map((e) => ({ provider: e.providerKey, model: e.model })),
+              }
             : null,
+          durationDays,
+          referencesMeta: referenceMeta(references),
         });
         await store.save();
-        enqueueMission(store, config, record.id, llmOverride);
+        enqueueMission(store, config, record.id, engines.length ? engines : null, references);
         return sendJson(res, 202, { id: record.id, status: 'queued' });
       }
 

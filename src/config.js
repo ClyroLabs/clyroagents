@@ -251,3 +251,26 @@ export function sanitizeSecret(text, secret) {
   if (!secret) return s;
   return s.split(secret).join('[chave omitida]');
 }
+
+// Cadeia de motores para alternância automática (fallback): o painel pode
+// enviar llm_chain = [llm, llm, ...] (principal primeiro). Cada item passa
+// pela mesma validação de resolveMissionLlm. Retorna [] se ausente.
+export function resolveMissionLlmChain(input) {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) {
+    throw new Error('Campo llm_chain inválido: esperado lista de motores.');
+  }
+  if (input.length > 7) {
+    throw new Error('Campo llm_chain: máximo de 7 motores na cadeia.');
+  }
+  return input.map((item) => resolveMissionLlm(item));
+}
+
+// Remove várias chaves de um texto (cadeia inteira).
+export function sanitizeSecrets(text, secrets) {
+  let out = String(text == null ? '' : text);
+  for (const secret of secrets || []) {
+    if (secret) out = out.split(secret).join('[chave omitida]');
+  }
+  return out;
+}

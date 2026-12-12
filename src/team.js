@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { runAgent } from './agent.js';
 import { createTools } from './tools.js';
+import { referencesPrompt } from './references.js';
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
 - Supabase: o time pode ler, editar e gravar, e aprovar mudanças em produção, DESDE QUE não altere nem viole dados sensíveis (documentos pessoais, senhas ou dados sem autorização). Acesso a dados sensíveis só com aprovação do Bruno antes.
@@ -58,7 +59,11 @@ async function listTopLevel(workdir) {
   return res.output.split('\n').slice(0, 200).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null }) {
+  const refsText = referencesPrompt(references);
+  const deadlineText = durationDays
+    ? `Prazo de referência definido pelo solicitante: ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}. Dimensione o plano e a profundidade para esse horizonte/complexidade; é referência de planejamento, não um corte automático.`
+    : '';
   const phases = {};
   const commits = [];
   const startedAt = new Date().toISOString();
@@ -88,7 +93,7 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     maxSteps,
     onStep,
     system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${rules}`,
-    user: `Missão: ${mission}.\n\nArquivos na raiz do repositório:\n${topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
+    user: `Missão: ${mission}.\n\n${[refsText, deadlineText].filter(Boolean).join('\n\n')}${refsText || deadlineText ? '\n\n' : ''}Arquivos na raiz do repositório:\n${topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
   });
   if (!architect.finished || !Array.isArray(architect.result?.tasks) || architect.result.tasks.length === 0) {
     return blockedReport({ mission, workdir, startedAt, phases, reason: `O Arquiteto não entregou um plano válido: ${architect.error || 'sem tarefas'}` });
@@ -100,7 +105,7 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
   setPhase('implement');
   const workerResults = await Promise.all(
     tracks.map((track, index) =>
-      runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep }),
+      runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, refsText, deadlineText }),
     ),
   );
   await commit('implementação');
@@ -114,7 +119,7 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     setPhase('repair');
     const repaired = await Promise.all(
       tracks.map((track, index) =>
-        runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback: verification.feedback }),
+        runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback: verification.feedback, refsText, deadlineText }),
       ),
     );
     for (let i = 0; i < repaired.length; i += 1) {
@@ -127,10 +132,10 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
 
   // ---------- report ----------
   setPhase('report');
-  return buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits });
+  return buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits, references, durationDays, deadlineAt });
 }
 
-async function runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback = '' }) {
+async function runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback = '', refsText = '', deadlineText = '' }) {
   const role = WORKER_ROLES[index] || `Engenheiro ${index + 1}`;
   const trackFile = `RELATORIO-TRILHA-${index + 1}.md`;
   const run = await runAgent({
@@ -142,6 +147,8 @@ async function runWorker({ llm, mission, workdir, maxSteps, rules, track, index,
     system: `Você é o ${role} do time agêntico da Clyro. Trilha: ${track.name}. Implemente APENAS as tarefas da sua trilha, sem invadir o escopo das outras e sem fazer nada fora da missão. Trabalhe dentro das regras do time. Responda em pt-BR.\n${rules}`,
     user: [
       `Missão: ${mission}.`,
+      refsText,
+      deadlineText,
       `Sua trilha (${index + 1} — ${track.name}):`,
       JSON.stringify(track.tasks, null, 2),
       repairFeedback ? `REPARO — feedback do Revisor/QA (corrija apenas o apontado):\n${repairFeedback}` : '',
@@ -222,7 +229,7 @@ async function blockedReport({ mission, workdir, startedAt, phases, reason }) {
   };
 }
 
-async function buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits = [] }) {
+async function buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits = [], references = [], durationDays = null, deadlineAt = null }) {
   const finishedAt = new Date().toISOString();
   const filesChanged = unionFiles(workerResults);
   const blockers = [...new Set(workerResults.flatMap((r) => r.blockers || []))];
@@ -246,7 +253,9 @@ async function buildReport({ mission, workdir, startedAt, phases, workerResults,
     `**Status:** ${status === 'completed' ? 'concluída — verificação aprovada' : 'bloqueada — verificação reprovada'}`,
     `**Início:** ${startedAt}`,
     `**Fim:** ${finishedAt}`,
+    ...(durationDays ? [`**Prazo de referência:** ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}`] : []),
     ``,
+    ...(references.length ? ['## Arquivos de referência', '', ...references.map((r) => `- ${r.name}`), ''] : []),
     `## O que foi feito`,
     ``,
     ...workerResults.map((r, i) => `- **Trilha ${i + 1}:** ${r.summary}`),
@@ -282,6 +291,9 @@ async function buildReport({ mission, workdir, startedAt, phases, workerResults,
     blockers,
     verification,
     plan,
+    references,
+    durationDays,
+    deadlineAt,
     startedAt,
     finishedAt,
     report_text: reportText,

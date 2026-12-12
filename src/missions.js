@@ -9,7 +9,20 @@ import { validateRepoUrl } from './guardrails.js';
 import { runTeam } from './team.js';
 import { createTools } from './tools.js';
 import { notifyMissionDone } from './notify.js';
-import { sanitizeSecret } from './config.js';
+import { sanitizeSecrets } from './config.js';
+import { writeReferences, referenceMeta } from './references.js';
+import { createLlmChain, llmChainInfo } from './llm.js';
+
+export const ALLOWED_DURATION_DAYS = [1, 3, 30, 45, 60, 90, 120];
+
+export function resolveDurationDays(input) {
+  if (input === undefined || input === null || input === '') return null;
+  const days = Number(input);
+  if (!ALLOWED_DURATION_DAYS.includes(days)) {
+    throw new Error('Campo duration_days inválido: use 1 (24 horas), 3, 30, 45, 60, 90 ou 120.');
+  }
+  return days;
+}
 
 function runExecFile(file, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -103,7 +116,7 @@ export class MissionStore {
     }
   }
 
-  create({ mission, repo_url, branch, llmMeta }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [] }) {
     const id = randomUUID();
     const record = {
       id,
@@ -124,6 +137,13 @@ export class MissionStore {
       review: null,
       // Só provedor/modelo do LLM do cliente — a chave nunca entra no registro.
       llm: llmMeta || null,
+      // Prazo de referência (complexidade): não encerra a missão sozinho.
+      durationDays: durationDays || null,
+      deadlineAt: durationDays
+        ? new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString()
+        : null,
+      // Arquivos de referência: só nomes/metadados, nunca o conteúdo.
+      references: referencesMeta || [],
       updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
@@ -147,6 +167,9 @@ export class MissionStore {
       finishedAt: m.finishedAt,
       publish: m.publish || null,
       review: m.review || null,
+      durationDays: m.durationDays || null,
+      deadlineAt: m.deadlineAt || null,
+      references: m.references || [],
     }));
   }
 
@@ -199,15 +222,18 @@ export async function diffText(workdir, baseSha) {
 // várias missões com 3 agentes em paralelo ao mesmo tempo).
 let queue = Promise.resolve();
 
-// llmOverride (chave do cliente) vive só nesta closure em memória:
-// não vai para o registro, o disco, o Supabase nem o relatório.
-export function enqueueMission(store, config, id, llmOverride = null) {
-  queue = queue.then(() => executeMission(store, config, id, llmOverride)).catch(() => {});
+// llmEngines (chaves do cliente, cadeia de fallback) e references
+// (conteúdo dos arquivos) vivem só nesta closure em memória: não vão
+// para o registro, o disco, o Supabase nem o relatório.
+export function enqueueMission(store, config, id, llmEngines = null, references = []) {
+  queue = queue.then(() => executeMission(store, config, id, llmEngines, references)).catch(() => {});
   return queue;
 }
 
-async function executeMission(store, config, id, llmOverride = null) {
-  const secret = llmOverride ? llmOverride.apiKey : '';
+async function executeMission(store, config, id, llmEngines = null, references = []) {
+  const engines = Array.isArray(llmEngines) ? llmEngines : (llmEngines ? [llmEngines] : []);
+  const secrets = engines.map((e) => e.apiKey).filter(Boolean);
+  const llm = engines.length ? createLlmChain(engines) : config.llm;
   const record = store.get(id);
   if (!record) return;
   const startedAt = new Date().toISOString();
@@ -219,14 +245,29 @@ async function executeMission(store, config, id, llmOverride = null) {
     const baseBranch = (await gitIn(record.workdir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
   } catch (err) {
-    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: sanitizeSecret(`Falha ao clonar o repositório: ${err.message}`, secret) });
+    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao clonar o repositório: ${err.message}`, secrets) });
     notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
   }
 
+  let refsMeta = record.references || [];
+  if (references && references.length) {
+    try {
+      refsMeta = await writeReferences(record.workdir, references);
+      await store.update(id, { references: refsMeta });
+    } catch (err) {
+      await store.update(id, { status: 'failed', phase: 'references', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao gravar arquivos de referência: ${err.message}`, secrets) });
+      notifyMissionDone(config, store.get(id)).catch(() => {});
+      return;
+    }
+  }
+
   const report = await runTeam({
-    llm: llmOverride || config.llm,
+    llm,
     mission: record.mission,
+    references: refsMeta,
+    durationDays: record.durationDays || null,
+    deadlineAt: record.deadlineAt || null,
     workdir: record.workdir,
     maxSteps: config.maxAgentSteps,
     rules: config.rulesOverride || undefined,
@@ -234,7 +275,7 @@ async function executeMission(store, config, id, llmOverride = null) {
     onPhase: (phase) => {
       store.update(id, { phase }).catch(() => {});
     },
-  }).catch((err) => ({ status: 'failed', error: sanitizeSecret(err.message, secret) }));
+  }).catch((err) => ({ status: 'failed', error: sanitizeSecrets(err.message, secrets) }));
 
   if (report.status === 'failed') {
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
@@ -242,7 +283,26 @@ async function executeMission(store, config, id, llmOverride = null) {
     return;
   }
 
-  if (secret && report.report_text) report.report_text = sanitizeSecret(report.report_text, secret);
+  const chainInfo = llmChainInfo(llm);
+  if (chainInfo) {
+    report.llm_engines = chainInfo;
+    if (report.report_text) {
+      const active = chainInfo.engines[chainInfo.active_index];
+      const lines = ['', '## Motor de IA', '',
+        `- Motor que concluiu: ${active ? `${active.provider}/${active.model}` : 'padrão da plataforma'}`];
+      if (chainInfo.switches.length) {
+        lines.push('- Alternância automática durante a missão:');
+        for (const sw of chainInfo.switches) lines.push(`  - ${sw.from} → ${sw.to} (${sw.reason})`);
+      } else if (chainInfo.engines.length > 1) {
+        lines.push('- Cadeia de fallback configurada; nenhuma troca foi necessária.');
+      }
+      report.report_text += `\n${lines.join('\n')}\n`;
+    }
+  }
+  if (refsMeta.length && report.report_text && !report.report_text.includes('Arquivos de referência')) {
+    report.report_text += `\n## Arquivos de referência\n\n${refsMeta.map((r) => `- ${r.name}`).join('\n')}\n`;
+  }
+  if (report.report_text) report.report_text = sanitizeSecrets(report.report_text, secrets);
   await store.update(id, {
     status: report.status,
     phase: 'report',
