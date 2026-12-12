@@ -12,6 +12,9 @@ import { notifyMissionDone } from './notify.js';
 import { sanitizeSecrets } from './config.js';
 import { writeReferences, referenceMeta } from './references.js';
 import { createLlmChain, llmChainInfo } from './llm.js';
+import { resolveTeamMode, teamModeInfo } from './modes.js';
+
+export { resolveTeamMode };
 
 export const ALLOWED_DURATION_DAYS = [1, 3, 30, 45, 60, 90, 120];
 
@@ -116,7 +119,7 @@ export class MissionStore {
     }
   }
 
-  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [] }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full' }) {
     const id = randomUUID();
     const record = {
       id,
@@ -144,6 +147,8 @@ export class MissionStore {
         : null,
       // Arquivos de referência: só nomes/metadados, nunca o conteúdo.
       references: referencesMeta || [],
+      // Segmentação de agentes por natureza da missão (anti-desperdício).
+      teamMode: resolveTeamMode(teamMode),
       updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
@@ -170,6 +175,7 @@ export class MissionStore {
       durationDays: m.durationDays || null,
       deadlineAt: m.deadlineAt || null,
       references: m.references || [],
+      teamMode: m.teamMode || 'full',
     }));
   }
 
@@ -264,6 +270,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
 
   const report = await runTeam({
     llm,
+    teamMode: record.teamMode || 'full',
     mission: record.mission,
     references: refsMeta,
     durationDays: record.durationDays || null,
@@ -281,6 +288,14 @@ async function executeMission(store, config, id, llmEngines = null, references =
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
     notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
+  }
+
+  // Modos sem alteração de código (planejamento/revisão): qualquer escrita
+  // indevida do agente é desfeita — o clone volta ao commit base e aprovar
+  // apenas registra a decisão, sem push vazio.
+  if (!teamModeInfo(record.teamMode || 'full').modifiesCode && record.baseSha) {
+    await gitIn(record.workdir, ['reset', '--hard', record.baseSha]).catch(() => {});
+    await gitIn(record.workdir, ['clean', '-fd', '-e', '.strata-referencias']).catch(() => {});
   }
 
   const chainInfo = llmChainInfo(llm);

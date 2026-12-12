@@ -19,7 +19,7 @@ import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { loadConfig, resolveMissionLlm, resolveMissionLlmChain } from './src/config.js';
 import { validateReferences, referenceMeta } from './src/references.js';
-import { MissionStore, enqueueMission, diffText, resolveDurationDays } from './src/missions.js';
+import { MissionStore, enqueueMission, diffText, resolveDurationDays, resolveTeamMode } from './src/missions.js';
 import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
 import fs from 'node:fs/promises';
@@ -135,7 +135,9 @@ const server = http.createServer(async (req, res) => {
         let engines = [];
         let references = [];
         let durationDays = null;
+        let teamMode = 'full';
         try {
+          teamMode = resolveTeamMode(body.team_mode ?? body.mode);
           engines = resolveMissionLlmChain(body.llm_chain);
           if (!engines.length && body.llm) engines = [resolveMissionLlm(body.llm)];
           // Último recurso opcional: motor padrão da plataforma (workspace
@@ -158,10 +160,11 @@ const server = http.createServer(async (req, res) => {
             : null,
           durationDays,
           referencesMeta: referenceMeta(references),
+          teamMode,
         });
         await store.save();
         enqueueMission(store, config, record.id, engines.length ? engines : null, references);
-        return sendJson(res, 202, { id: record.id, status: 'queued' });
+        return sendJson(res, 202, { id: record.id, status: 'queued', team_mode: teamMode });
       }
 
       if (req.method === 'GET' && parts.length === 2) {

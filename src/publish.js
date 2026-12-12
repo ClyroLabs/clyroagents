@@ -124,10 +124,24 @@ async function deployVercel(git, config, fetchImpl = fetch) {
 
 // Aprova e publica. Idempotente: missão já publicada devolve o registro
 // da publicação sem repetir push/deploy.
+// Há algo para publicar? Sem commits novos e sem alterações pendentes
+// (modos de planejamento/revisão, ou missão que não mudou nada), aprovar
+// apenas registra a decisão — nada de push vazio nem deploy.
+export async function hasPublishableChanges(record) {
+  try {
+    const head = (await runGit(record.workdir, ['rev-parse', 'HEAD'])).trim();
+    if (record.baseSha && head !== record.baseSha) return true;
+    const status = await runGit(record.workdir, ['status', '--porcelain']);
+    return Boolean(status.trim());
+  } catch {
+    return true; // Na dúvida, segue o fluxo normal de publicação.
+  }
+}
+
 export async function approveAndPublish(store, config, id, { fetchImpl, deployTarget = 'vercel' } = {}) {
   const record = store.get(id);
   if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
-  if (record.publish?.status === 'published') return record.publish;
+  if (record.publish?.status === 'published' || record.publish?.status === 'approved-no-changes') return record.publish;
   if (record.status !== 'completed') {
     throw Object.assign(
       new Error(`Só missão concluída pode ser aprovada (status atual: ${record.status}).`),
@@ -141,6 +155,17 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
     );
   }
   const target = ['vercel', 'none', 'lovable'].includes(deployTarget) ? deployTarget : 'vercel';
+  if (!(await hasPublishableChanges(record))) {
+    const publish = {
+      status: 'approved-no-changes',
+      approvedAt: new Date().toISOString(),
+      deployTarget: target,
+      git: null,
+      vercel: { status: 'skipped', reason: 'Sem alterações de código nesta missão — aprovação registrada, nada a publicar.' },
+    };
+    await store.update(id, { publish, review: { decision: 'approved', at: publish.approvedAt } });
+    return publish;
+  }
   const git = await pushToGithub(record, config);
   const vercel = target === 'vercel'
     ? await deployVercel(git, config, fetchImpl).catch((err) => ({
@@ -166,9 +191,9 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
 export async function rejectMission(store, id, reason = '') {
   const record = store.get(id);
   if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
-  if (record.publish?.status === 'published') {
+  if (record.publish?.status === 'published' || record.publish?.status === 'approved-no-changes') {
     throw Object.assign(
-      new Error('Esta missão já foi aprovada e publicada — não dá para desaprovar depois do push/deploy.'),
+      new Error('Esta missão já foi aprovada e publicada (ou aprovada sem alterações) — não dá para desaprovar depois da aprovação.'),
       { status: 409 },
     );
   }

@@ -1,18 +1,22 @@
-// Orquestração do time — as MESMAS 4 fases do roteiro original do Muse:
-//   inspect (Arquiteto planeja) → implement (3 engenheiros em paralelo) →
-//   verify (Revisor/QA) → report (relatório final em pt-BR).
-// Se o Revisor reprovar e for reparável, há UMA rodada de reparo + 2ª verificação.
-//
-// Adaptação necessária para o serviço standalone: no roteiro do Muse as 3
-// trilhas eram fixas da Etapa 5 da Clyro Med (API FastAPI, Storage/biometria,
-// cliente API). Aqui o Arquiteto define as 3 trilhas de cada missão — os
-// prompts, os papéis, as regras e os contratos JSON de saída são os mesmos.
+// Orquestração do time agêntico com segmentação por natureza da missão
+// (anti-desperdício de tokens — ver src/modes.js):
+//   full      Arquiteto → 3 engenheiros em paralelo → Revisor/QA → relatório
+//   planning  só Arquiteto (plano detalhado, sem alterar código)
+//   frontend  Arquiteto enxuto → 1 engenheiro frontend → Revisor/QA
+//   backend   Arquiteto enxuto → 1 engenheiro backend/dados → Revisor/QA
+//   review    só Revisor/QA (auditoria, sem implementar)
+//   quick-fix 1 engenheiro generalista → verificação leve (sem Arquiteto)
+//   docs      1 engenheiro de documentação → revisão leve
+// Se o Revisor reprovar e for reparável, há UMA rodada de reparo +
+// 2ª verificação (nos modos que implementam). Modos enxutos usam menos
+// passos, menos contexto do repo e max_tokens proporcional ao papel.
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { runAgent } from './agent.js';
 import { createTools } from './tools.js';
 import { referencesPrompt } from './references.js';
+import { teamModeInfo } from './modes.js';
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
 - Supabase: o time pode ler, editar e gravar, e aprovar mudanças em produção, DESDE QUE não altere nem viole dados sensíveis (documentos pessoais, senhas ou dados sem autorização). Acesso a dados sensíveis só com aprovação do Bruno antes.
@@ -25,13 +29,30 @@ export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026
 - Fazer commits locais com mensagens claras ao final do seu trabalho.
 - Escrever em pt-BR nos relatórios e mensagens de commit.`;
 
+// Orçamento por papel: passos, tokens por resposta e janela de contexto.
+// Papéis enxutos leem só o relevante e respondem mais curto.
+const BUDGETS = {
+  architect: { maxSteps: 50, maxTokens: 4096, contextChars: 100000 },
+  architectLean: { maxSteps: 16, maxTokens: 2560, contextChars: 50000 },
+  worker: { maxSteps: 50, maxTokens: 4096, contextChars: 100000 },
+  workerLean: { maxSteps: 36, maxTokens: 3072, contextChars: 70000 },
+  verifier: { maxSteps: 40, maxTokens: 3072, contextChars: 80000 },
+  verifierLight: { maxSteps: 14, maxTokens: 2048, contextChars: 45000 },
+  planner: { maxSteps: 24, maxTokens: 4096, contextChars: 70000 },
+  reviewer: { maxSteps: 32, maxTokens: 3584, contextChars: 80000 },
+};
+
+function budgetFor(base, maxStepsCap) {
+  return { ...base, maxSteps: Math.min(base.maxSteps, maxStepsCap) };
+}
+
 const WORKER_ROLES = [
   'Engenheiro de Dados',
   'Engenheiro de Plataforma',
   'Engenheiro Frontend',
 ];
 
-function groupTasksByTrack(tasks) {
+function groupTasksByTrack(tasks, maxTracks = 3) {
   const tracks = [];
   for (const task of tasks || []) {
     const name = String(task.track || 'Geral').trim() || 'Geral';
@@ -42,24 +63,22 @@ function groupTasksByTrack(tasks) {
     }
     track.tasks.push(task);
   }
-  // O time tem 3 engenheiros: no máximo 3 trilhas; se houver mais, as
-  // excedentes vão para a última trilha. Se houver menos, as trilhas vazias
-  // recebem tarefas divididas igualmente.
-  while (tracks.length > 3) {
+  while (tracks.length > maxTracks) {
     const extra = tracks.pop();
     tracks[tracks.length - 1].tasks.push(...extra.tasks);
   }
   return tracks;
 }
 
-async function listTopLevel(workdir) {
+async function listTopLevel(workdir, limit = 200) {
   const tools = createTools(workdir);
   const res = await tools.list_files({ path: '.' });
   if (!res.ok) return '(não foi possível listar o repositório)';
-  return res.output.split('\n').slice(0, 200).join('\n');
+  return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full' }) {
+  const mode = teamModeInfo(teamMode);
   const refsText = referencesPrompt(references);
   const deadlineText = durationDays
     ? `Prazo de referência definido pelo solicitante: ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}. Dimensione o plano e a profundidade para esse horizonte/complexidade; é referência de planejamento, não um corte automático.`
@@ -71,8 +90,6 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     phases.current = phase;
     onPhase(phase);
   };
-  // Commit local com mensagem clara (regras do time) — feito DURANTE a missão,
-  // para o Revisor/QA poder conferir os commits na verificação.
   const commit = async (label) => {
     if (typeof commitChanges !== 'function') return;
     try {
@@ -82,73 +99,193 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
       // Commit é melhor esforço: a missão vale mesmo sem ele.
     }
   };
+  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit };
+  const lean = mode.id !== 'full';
+  ctx.topLevel = await listTopLevel(workdir, lean ? 60 : 200);
 
-  // ---------- inspect: Arquiteto ----------
-  setPhase('inspect');
-  const topLevel = await listTopLevel(workdir);
+  switch (mode.id) {
+    case 'planning': return runPlanning(ctx);
+    case 'review': return runReview(ctx);
+    case 'frontend': return runSingleTrack(ctx, 'Engenheiro Frontend', 'frontend (interface, layout, componentes e experiência do usuário)');
+    case 'backend': return runSingleTrack(ctx, 'Engenheiro Backend & Dados', 'backend e dados (APIs, banco, integrações e regras de negócio)');
+    case 'quick-fix': return runDirect(ctx, {
+      role: 'Engenheiro generalista',
+      focus: 'correção rápida e delimitada: resolva exatamente o problema descrito, com a menor mudança segura possível, sem refatorações oportunistas',
+      verifyLabel: 'Verificação leve',
+    });
+    case 'docs': return runDirect(ctx, {
+      role: 'Engenheiro de documentação',
+      focus: 'documentação: escreva/atualize apenas documentação (README, guias, comentários), sem alterar comportamento de código',
+      verifyLabel: 'Revisão leve',
+    });
+    default: return runFull(ctx);
+  }
+}
+
+function missionHeader(ctx) {
+  const extra = [ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
+  return `Missão: ${ctx.mission}.\n\n${extra ? `${extra}\n\n` : ''}`;
+}
+
+// ---------- full: Arquiteto → 3 engenheiros → Revisor/QA ----------
+async function runFull(ctx) {
+  const { mission, workdir, startedAt, phases } = ctx;
+  ctx.setPhase('inspect');
   const architect = await runAgent({
-    llm,
-    role: 'Arquiteto',
-    workdir,
-    maxSteps,
-    onStep,
-    system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${rules}`,
-    user: `Missão: ${mission}.\n\n${[refsText, deadlineText].filter(Boolean).join('\n\n')}${refsText || deadlineText ? '\n\n' : ''}Arquivos na raiz do repositório:\n${topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
+    llm: ctx.llm, role: 'Arquiteto', workdir, onStep: ctx.onStep,
+    ...budgetFor(BUDGETS.architect, ctx.maxSteps),
+    system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${ctx.rules}`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório:\n${ctx.topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
   });
   if (!architect.finished || !Array.isArray(architect.result?.tasks) || architect.result.tasks.length === 0) {
-    return blockedReport({ mission, workdir, startedAt, phases, reason: `O Arquiteto não entregou um plano válido: ${architect.error || 'sem tarefas'}` });
+    return blockedReport(ctx, `O Arquiteto não entregou um plano válido: ${architect.error || 'sem tarefas'}`);
   }
   const plan = architect.result;
-  const tracks = groupTasksByTrack(plan.tasks);
+  const tracks = groupTasksByTrack(plan.tasks, 3);
+  return implementAndVerify(ctx, tracks, plan, WORKER_ROLES);
+}
 
-  // ---------- implement: 3 engenheiros em paralelo ----------
-  setPhase('implement');
-  const workerResults = await Promise.all(
-    tracks.map((track, index) =>
-      runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, refsText, deadlineText }),
-    ),
+// ---------- frontend/backend: Arquiteto enxuto → 1 engenheiro → Revisor ----------
+async function runSingleTrack(ctx, workerRole, focus) {
+  ctx.setPhase('inspect');
+  const architect = await runAgent({
+    llm: ctx.llm, role: 'Arquiteto (enxuto)', workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(BUDGETS.architectLean, ctx.maxSteps),
+    system: `Você é o Arquiteto (enxuto) do time agêntico da Clyro. Modo econômico: planeje SOMENTE o escopo de ${focus}, em uma única trilha para um engenheiro. Leia apenas os arquivos relevantes — não explore o repositório inteiro. Responda em pt-BR.\n${ctx.rules}`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nProduza as tarefas concretas de uma única trilha de ${focus}. Para cada tarefa: id, title, track, files e done_when. Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
+  });
+  if (!architect.finished || !Array.isArray(architect.result?.tasks) || architect.result.tasks.length === 0) {
+    return blockedReport(ctx, `O Arquiteto (enxuto) não entregou um plano válido: ${architect.error || 'sem tarefas'}`);
+  }
+  const plan = architect.result;
+  const tracks = groupTasksByTrack(plan.tasks, 1);
+  return implementAndVerify(ctx, tracks, plan, [workerRole], { lean: true });
+}
+
+async function implementAndVerify(ctx, tracks, plan, roles, { lean = false } = {}) {
+  ctx.setPhase('implement');
+  let workerResults = await Promise.all(
+    tracks.map((track, index) => runWorker(ctx, track, index, roles[index] || `Engenheiro ${index + 1}`, { lean })),
   );
-  await commit('implementação');
+  await ctx.commit('implementação');
 
-  // ---------- verify: Revisor/QA ----------
-  setPhase('verify');
-  let verification = await runVerifier({ llm, mission, workdir, maxSteps, rules, results: workerResults, onStep });
+  ctx.setPhase('verify');
+  let verification = await runVerifier(ctx, workerResults);
 
-  // ---------- uma rodada de reparo, se reprovado e reparável ----------
   if (!verification.passed && verification.retryable) {
-    setPhase('repair');
+    ctx.setPhase('repair');
     const repaired = await Promise.all(
-      tracks.map((track, index) =>
-        runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback: verification.feedback, refsText, deadlineText }),
-      ),
+      tracks.map((track, index) => runWorker(ctx, track, index, roles[index] || `Engenheiro ${index + 1}`, { lean, repairFeedback: verification.feedback })),
     );
     for (let i = 0; i < repaired.length; i += 1) {
       if (repaired[i]) workerResults[i] = repaired[i];
     }
-    await commit('reparo');
-    setPhase('verify');
-    verification = await runVerifier({ llm, mission, workdir, maxSteps, rules, results: workerResults, onStep });
+    await ctx.commit('reparo');
+    ctx.setPhase('verify');
+    verification = await runVerifier(ctx, workerResults);
   }
 
-  // ---------- report ----------
-  setPhase('report');
-  return buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits, references, durationDays, deadlineAt });
+  ctx.setPhase('report');
+  return buildReport(ctx, { workerResults, verification, plan });
 }
 
-async function runWorker({ llm, mission, workdir, maxSteps, rules, track, index, onStep, repairFeedback = '', refsText = '', deadlineText = '' }) {
-  const role = WORKER_ROLES[index] || `Engenheiro ${index + 1}`;
+// ---------- quick-fix/docs: 1 engenheiro direto → verificação leve ----------
+async function runDirect(ctx, { role, focus, verifyLabel }) {
+  ctx.setPhase('implement');
+  const track = { name: ctx.mode.label, tasks: [{ id: '1', title: ctx.mission, track: ctx.mode.label, files: [], done_when: 'Missão cumprida conforme descrito, sem sair do escopo.' }] };
+  let workerResults = [await runWorker(ctx, track, 0, role, { lean: true, focus })];
+  await ctx.commit('implementação');
+
+  ctx.setPhase('verify');
+  let verification = await runVerifier(ctx, workerResults, { light: true, label: verifyLabel });
+
+  if (!verification.passed && verification.retryable) {
+    ctx.setPhase('repair');
+    workerResults = [await runWorker(ctx, track, 0, role, { lean: true, focus, repairFeedback: verification.feedback })];
+    await ctx.commit('reparo');
+    ctx.setPhase('verify');
+    verification = await runVerifier(ctx, workerResults, { light: true, label: verifyLabel });
+  }
+
+  ctx.setPhase('report');
+  return buildReport(ctx, { workerResults, verification, plan: null });
+}
+
+// ---------- planning: só Arquiteto, sem alterar código ----------
+async function runPlanning(ctx) {
+  ctx.setPhase('inspect');
+  const run = await runAgent({
+    llm: ctx.llm, role: 'Arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(BUDGETS.planner, ctx.maxSteps),
+    system: `Você é o Arquiteto do time agêntico da Clyro, em modo SOMENTE PLANEJAMENTO. Produza um plano detalhado e acionável SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Leia só os arquivos relevantes. Responda em pt-BR.\n${ctx.rules}`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nEntregue o plano da missão: objetivo, abordagem, tarefas concretas em ordem (com arquivos envolvidos e critério de pronto), riscos, estimativa de esforço e o modo de execução recomendado (time completo, frontend, backend, correção rápida ou documentação). NÃO altere arquivos. Encerre com a ação finish e result no formato {"plan":"plano detalhado em markdown (pt-BR)","tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"risks":["..."],"estimate":"...","recommended_mode":"full|frontend|backend|quick-fix|docs"}.`,
+  });
+  ctx.setPhase('report');
+  if (!run.finished || !run.result || typeof run.result.plan !== 'string') {
+    return blockedReport(ctx, `O Arquiteto não entregou um plano válido: ${run.error || 'sem plano'}`);
+  }
+  const result = run.result;
+  const workerResults = [{
+    files_changed: [],
+    summary: `Plano entregue pelo Arquiteto (sem alteração de código).${result.estimate ? ` Estimativa: ${result.estimate}` : ''}${result.recommended_mode ? ` Modo recomendado para executar: ${result.recommended_mode}.` : ''}`,
+    blockers: [],
+  }];
+  const verification = { passed: true, retryable: false, feedback: 'Modo somente planejamento: nenhum código foi alterado; plano entregue para decisão.', blockers: [] };
+  return buildReport(ctx, {
+    workerResults, verification,
+    plan: { tasks: Array.isArray(result.tasks) ? result.tasks : [], notes: result.plan },
+    extraSections: [
+      ['Plano detalhado', result.plan],
+      ...(Array.isArray(result.risks) && result.risks.length
+        ? [['Riscos', result.risks.map((r) => `- ${r}`).join('\n')]] : []),
+    ],
+  });
+}
+
+// ---------- review: só Revisor/QA, auditoria sem implementar ----------
+async function runReview(ctx) {
+  ctx.setPhase('verify');
+  const run = await runAgent({
+    llm: ctx.llm, role: 'Revisor/QA', workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(BUDGETS.reviewer, ctx.maxSteps),
+    system: `Você é o Revisor/QA do time agêntico da Clyro, em modo AUDITORIA. Examine o repositório/branch e aponte problemas com evidências, SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Você pode propor correções no relatório, mas não as implemente. Responda em pt-BR.\n${ctx.rules}`,
+    user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nAudite o que a missão pede (ou, sem foco específico: correção, segurança, segredos expostos, testes e consistência). Para cada achado: severidade (alta/média/baixa), arquivo, evidência e correção proposta. NÃO altere arquivos. Encerre com a ação finish e result no formato {"passed":true,"summary":"resumo da auditoria em pt-BR","findings":[{"severity":"alta|média|baixa","file":"...","evidence":"...","fix":"..."}],"blockers":[]}. "passed" é true apenas se não houver achado de severidade alta.`,
+  });
+  ctx.setPhase('report');
+  if (!run.finished || !run.result || typeof run.result.summary !== 'string') {
+    return blockedReport(ctx, `O Revisor/QA não entregou uma auditoria válida: ${run.error || 'sem resultado'}`);
+  }
+  const result = run.result;
+  const findings = Array.isArray(result.findings) ? result.findings : [];
+  const workerResults = [{ files_changed: [], summary: result.summary, blockers: Array.isArray(result.blockers) ? result.blockers : [] }];
+  const verification = {
+    passed: result.passed !== false,
+    retryable: false,
+    feedback: findings.length
+      ? `${findings.length} achado(s) na auditoria — ver seção de achados. Nenhum código foi alterado.`
+      : 'Auditoria concluída sem achados. Nenhum código foi alterado.',
+    blockers: [],
+  };
+  return buildReport(ctx, {
+    workerResults, verification, plan: null,
+    extraSections: findings.length
+      ? [['Achados da auditoria', findings.map((f) =>
+          `- **[${f.severity || 'média'}]** ${f.file || '(geral)'} — ${f.evidence || ''}${f.fix ? `\n  Correção proposta: ${f.fix}` : ''}`,
+        ).join('\n')]]
+      : [],
+  });
+}
+
+async function runWorker(ctx, track, index, role, { lean = false, focus = '', repairFeedback = '' } = {}) {
   const trackFile = `RELATORIO-TRILHA-${index + 1}.md`;
   const run = await runAgent({
-    llm,
+    llm: ctx.llm,
     role: `${role} (Trilha ${index + 1}: ${track.name})`,
-    workdir,
-    maxSteps,
-    onStep,
-    system: `Você é o ${role} do time agêntico da Clyro. Trilha: ${track.name}. Implemente APENAS as tarefas da sua trilha, sem invadir o escopo das outras e sem fazer nada fora da missão. Trabalhe dentro das regras do time. Responda em pt-BR.\n${rules}`,
+    workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(lean ? BUDGETS.workerLean : BUDGETS.worker, ctx.maxSteps),
+    system: `Você é o ${role} do time agêntico da Clyro. Trilha: ${track.name}.${focus ? ` Foco: ${focus}.` : ''} Implemente APENAS as tarefas da sua trilha, sem invadir o escopo das outras e sem fazer nada fora da missão.${lean ? ' Modo econômico: leia só os arquivos relevantes e seja direto.' : ''} Trabalhe dentro das regras do time. Responda em pt-BR.\n${ctx.rules}`,
     user: [
-      `Missão: ${mission}.`,
-      refsText,
-      deadlineText,
+      missionHeader(ctx).trim(),
       `Sua trilha (${index + 1} — ${track.name}):`,
       JSON.stringify(track.tasks, null, 2),
       repairFeedback ? `REPARO — feedback do Revisor/QA (corrija apenas o apontado):\n${repairFeedback}` : '',
@@ -166,18 +303,15 @@ async function runWorker({ llm, mission, workdir, maxSteps, rules, track, index,
   };
 }
 
-async function runVerifier({ llm, mission, workdir, maxSteps, rules, results, onStep }) {
+async function runVerifier(ctx, results, { light = false, label = 'Revisor/QA' } = {}) {
   const run = await runAgent({
-    llm,
-    role: 'Revisor/QA',
-    workdir,
-    maxSteps,
-    onStep,
-    system: `Você é o Revisor/QA do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação. Responda em pt-BR.\n${rules}`,
-    user: `Missão: ${mission}.\n\nResultados da implementação:\n${JSON.stringify(results, null, 2)}\n\nVerifique: (1) o que foi pedido está implementado e é consistente com o plano; (2) os arquivos criados/alterados existem; (3) nenhum segredo ou valor de .env aparece nos arquivos; (4) nenhum .env foi lido ou alterado; (5) commits locais feitos com mensagens claras; (6) nada fora do escopo foi executado, instalado, aplicado ou publicado; nenhum dado sensível foi alterado; (7) nenhum deploy foi feito, salvo se a missão pedir. Encerre com a ação finish e result no formato {"passed":true,"retryable":false,"feedback":"...","blockers":[]}. "passed" só é true se TODOS os pontos passarem. "retryable" é true quando os problemas podem ser corrigidos com uma rodada de reparo.`,
+    llm: ctx.llm, role: label, workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(light ? BUDGETS.verifierLight : BUDGETS.verifier, ctx.maxSteps),
+    system: `Você é o ${label} do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação.${light ? ' Verificação leve e econômica: foque no essencial — o pedido foi cumprido, arquivos existem, sem segredos, sem sair do escopo.' : ''} Responda em pt-BR.\n${ctx.rules}`,
+    user: `Missão: ${ctx.mission}.\n\nResultados da implementação:\n${JSON.stringify(results, null, 2)}\n\nVerifique: (1) o que foi pedido está implementado e é consistente com o plano; (2) os arquivos criados/alterados existem; (3) nenhum segredo ou valor de .env aparece nos arquivos; (4) nenhum .env foi lido ou alterado; (5) commits locais feitos com mensagens claras; (6) nada fora do escopo foi executado, instalado, aplicado ou publicado; nenhum dado sensível foi alterado; (7) nenhum deploy foi feito, salvo se a missão pedir. Encerre com a ação finish e result no formato {"passed":true,"retryable":false,"feedback":"...","blockers":[]}. "passed" só é true se TODOS os pontos passarem. "retryable" é true quando os problemas podem ser corrigidos com uma rodada de reparo.`,
   });
   if (!run.finished || typeof run.result?.passed !== 'boolean') {
-    return { passed: false, retryable: false, feedback: `O Revisor/QA não entregou uma verificação válida: ${run.error || 'sem resultado'}`, blockers: [run.error || 'sem resultado'] };
+    return { passed: false, retryable: false, feedback: `O ${label} não entregou uma verificação válida: ${run.error || 'sem resultado'}`, blockers: [run.error || 'sem resultado'] };
   }
   return {
     passed: run.result.passed,
@@ -201,65 +335,79 @@ function unionFiles(results) {
   return files;
 }
 
-async function blockedReport({ mission, workdir, startedAt, phases, reason }) {
+function modeLines(ctx) {
+  return [
+    `**Modo de execução:** ${ctx.mode.label} (~${ctx.mode.estimatePct}% do consumo do time completo)`,
+    `**Agentes que atuaram:** ${ctx.mode.agents.join(', ')}`,
+  ];
+}
+
+async function blockedReport(ctx, reason) {
   const finishedAt = new Date().toISOString();
   const reportText = [
     `# Relatório da missão — BLOQUEADA`,
     ``,
-    `**Missão:** ${mission}`,
+    `**Missão:** ${ctx.mission}`,
     `**Status:** bloqueada`,
+    ...modeLines(ctx),
     `**Motivo:** ${reason}`,
-    `**Início:** ${startedAt}`,
+    `**Início:** ${ctx.startedAt}`,
     `**Fim:** ${finishedAt}`,
     ``,
     `Nada foi alterado no repositório.`,
   ].join('\n');
   return {
-    mission,
+    mission: ctx.mission,
     status: 'blocked',
-    phase: phases.current || 'inspect',
+    phase: ctx.phases.current || 'inspect',
+    team_mode: ctx.mode.id,
+    agents: ctx.mode.agents,
+    estimate_pct: ctx.mode.estimatePct,
     files_changed: [],
-    commits: [],
+    commits: ctx.commits,
     summary: reason,
     blockers: [reason],
     verification: null,
-    startedAt,
+    startedAt: ctx.startedAt,
     finishedAt,
     report_text: reportText,
   };
 }
 
-async function buildReport({ mission, workdir, startedAt, phases, workerResults, verification, plan, commits = [], references = [], durationDays = null, deadlineAt = null }) {
+async function buildReport(ctx, { workerResults, verification, plan, extraSections = [] }) {
   const finishedAt = new Date().toISOString();
-  const filesChanged = unionFiles(workerResults);
+  const filesChanged = ctx.mode.modifiesCode ? unionFiles(workerResults) : [];
   const blockers = [...new Set(workerResults.flatMap((r) => r.blockers || []))];
   const status = verification.passed ? 'completed' : 'blocked';
 
-  // Junta os relatórios das trilhas no relatório final da missão.
   const trackDocs = [];
-  for (let i = 1; i <= workerResults.length; i += 1) {
-    try {
-      const content = await fs.readFile(path.join(workdir, `RELATORIO-TRILHA-${i}.md`), 'utf8');
-      trackDocs.push(content);
-    } catch {
-      // Trilha sem documento: segue sem ele.
+  if (ctx.mode.modifiesCode) {
+    for (let i = 1; i <= workerResults.length; i += 1) {
+      try {
+        const content = await fs.readFile(path.join(ctx.workdir, `RELATORIO-TRILHA-${i}.md`), 'utf8');
+        trackDocs.push(content);
+      } catch {
+        // Trilha sem documento: segue sem ele.
+      }
     }
   }
 
   const reportText = [
     `# Relatório da missão — ${status === 'completed' ? 'concluída' : 'bloqueada'}`,
     ``,
-    `**Missão:** ${mission}`,
+    `**Missão:** ${ctx.mission}`,
     `**Status:** ${status === 'completed' ? 'concluída — verificação aprovada' : 'bloqueada — verificação reprovada'}`,
-    `**Início:** ${startedAt}`,
+    ...modeLines(ctx),
+    `**Início:** ${ctx.startedAt}`,
     `**Fim:** ${finishedAt}`,
-    ...(durationDays ? [`**Prazo de referência:** ${durationDays === 1 ? '24 horas' : `${durationDays} dias`}${deadlineAt ? ` (até ${deadlineAt})` : ''}`] : []),
+    ...(ctx.durationDays ? [`**Prazo de referência:** ${ctx.durationDays === 1 ? '24 horas' : `${ctx.durationDays} dias`}${ctx.deadlineAt ? ` (até ${ctx.deadlineAt})` : ''}`] : []),
     ``,
-    ...(references.length ? ['## Arquivos de referência', '', ...references.map((r) => `- ${r.name}`), ''] : []),
+    ...(ctx.references.length ? ['## Arquivos de referência', '', ...ctx.references.map((r) => `- ${r.name}`), ''] : []),
     `## O que foi feito`,
     ``,
-    ...workerResults.map((r, i) => `- **Trilha ${i + 1}:** ${r.summary}`),
+    ...workerResults.map((r, i) => `- **${ctx.mode.agents[Math.min(i + (ctx.mode.id === 'full' ? 1 : 0), ctx.mode.agents.length - 1)] || `Trilha ${i + 1}`}:** ${r.summary}`),
     ``,
+    ...extraSections.flatMap(([title, body]) => [`## ${title}`, '', body, '']),
     `## Arquivos alterados`,
     ``,
     ...(filesChanged.length ? filesChanged.map((f) => `- ${f}`) : ['- (nenhum)']),
@@ -267,6 +415,7 @@ async function buildReport({ mission, workdir, startedAt, phases, workerResults,
     `## Verificação (Revisor/QA)`,
     ``,
     verification.passed ? 'Aprovada.' : `Reprovada: ${verification.feedback}`,
+    ...(verification.passed && verification.feedback ? ['', verification.feedback] : []),
     ``,
     ...(blockers.length ? ['## Bloqueios', '', ...blockers.map((b) => `- ${b}`), ''] : []),
     ...(trackDocs.length ? ['## Detalhes por trilha', '', ...trackDocs] : []),
@@ -274,27 +423,34 @@ async function buildReport({ mission, workdir, startedAt, phases, workerResults,
     `Nada fora do escopo foi executado ou alterado; dados sensíveis intactos.`,
   ].join('\n');
 
-  try {
-    await fs.writeFile(path.join(workdir, 'RELATORIO-MISSAO.md'), reportText, 'utf8');
-    if (!filesChanged.includes('RELATORIO-MISSAO.md')) filesChanged.push('RELATORIO-MISSAO.md');
-  } catch {
-    // Se não der para escrever o relatório no repo, ele segue só na API.
+  // Modos sem alteração de código não escrevem relatório no repo:
+  // aprovar apenas registra a decisão, sem push vazio.
+  if (ctx.mode.modifiesCode) {
+    try {
+      await fs.writeFile(path.join(ctx.workdir, 'RELATORIO-MISSAO.md'), reportText, 'utf8');
+      if (!filesChanged.includes('RELATORIO-MISSAO.md')) filesChanged.push('RELATORIO-MISSAO.md');
+    } catch {
+      // Se não der para escrever o relatório no repo, ele segue só na API.
+    }
   }
 
   return {
-    mission,
+    mission: ctx.mission,
     status,
     phase: 'report',
+    team_mode: ctx.mode.id,
+    agents: ctx.mode.agents,
+    estimate_pct: ctx.mode.estimatePct,
     files_changed: filesChanged,
-    commits,
+    commits: ctx.commits,
     summary: workerResults.map((r) => r.summary).join('\n'),
     blockers,
     verification,
     plan,
-    references,
-    durationDays,
-    deadlineAt,
-    startedAt,
+    references: ctx.references,
+    durationDays: ctx.durationDays,
+    deadlineAt: ctx.deadlineAt,
+    startedAt: ctx.startedAt,
     finishedAt,
     report_text: reportText,
   };

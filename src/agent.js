@@ -54,7 +54,7 @@ function compactTranscript(transcript, maxChars = 100000) {
   return [first, { role: 'user', content: '[histórico antigo resumido pelo sistema para economizar contexto]' }, ...keep];
 }
 
-export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {} }) {
+export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000 }) {
   const tools = createTools(workdir);
   const systemPrompt = `${system}\n\n${TOOL_INSTRUCTIONS}`;
   let transcript = [{ role: 'user', content: user }];
@@ -62,7 +62,8 @@ export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50
   for (let step = 1; step <= maxSteps; step += 1) {
     const text = await chat(llm, {
       system: systemPrompt,
-      messages: compactTranscript(transcript),
+      messages: compactTranscript(transcript, contextChars),
+      maxTokens,
     });
     const action = parseAction(text);
     if (!action || typeof action.action !== 'string') {

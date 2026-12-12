@@ -146,6 +146,27 @@ Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
 }
 ```
 
+### Segmentação de agentes por missão (`team_mode`)
+
+Anti-desperdício de tokens: `POST /missions` aceita `team_mode` (ou
+`mode`) e só os agentes necessários para a natureza da missão executam,
+com menos passos/contexto nos modos enxutos. Estimativa = consumo
+relativo ao time completo.
+
+| Modo | Agentes | Estimativa |
+|---|---|---|
+| `full` (padrão) | Arquiteto + 3 engenheiros + Revisor/QA | 100% |
+| `planning` | Só Arquiteto (plano, sem alterar código) | ~15% |
+| `frontend` | Arquiteto enxuto + engenheiro frontend + Revisor | ~45% |
+| `backend` | Arquiteto enxuto + engenheiro backend/dados + Revisor | ~45% |
+| `review` | Só Revisor/QA (auditoria, sem implementar) | ~25% |
+| `quick-fix` | 1 engenheiro generalista + verificação leve | ~30% |
+| `docs` | 1 engenheiro de documentação + revisão leve | ~30% |
+
+Sem o campo, vale `full` (missões antigas compatíveis). Nos modos sem
+alteração de código (`planning`/`review`), aprovar apenas registra a
+decisão (`approved-no-changes`), sem push vazio nem deploy.
+
 ### Extras (leitura do trabalho)
 
 - `GET /missions/:id/diff` — `git diff` do trabalho contra o commit de
