@@ -1,6 +1,9 @@
 // Servidor HTTP do time agêntico da Clyro (standalone, para o Render).
 //
 //   GET  /health              → { status: 'ok', provider, model }
+//   GET  /integrations/status → integrações configuradas no servidor
+//                                (só booleanos, sem segredos; exige a
+//                                TEAM_API_KEY quando ela está ativa)
 //   GET  /missions            → lista resumida das missões
 //   POST /missions            → { mission, repo_url, branch?, llm?, llm_chain?, references?, duration_days? } → 202
 //                                llm opcional = chave do cliente p/ esta missão (nunca persistida)
@@ -22,6 +25,7 @@ import { validateReferences, referenceMeta } from './src/references.js';
 import { MissionStore, enqueueMission, diffText, resolveDurationDays, resolveTeamMode } from './src/missions.js';
 import { approveAndPublish, rejectMission } from './src/publish.js';
 import { resolveWorkPath } from './src/guardrails.js';
+import { buildIntegrationsStatus } from './src/integrations-status.js';
 import fs from 'node:fs/promises';
 
 let config;
@@ -108,6 +112,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, { status: 'ok', provider: config.llm.provider, model: config.llm.model });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/integrations/status') {
+      if (!authorized(req)) return sendJson(res, 401, { error: 'Não autorizado. Envie Authorization: Bearer <TEAM_API_KEY>.' });
+      return sendJson(res, 200, buildIntegrationsStatus(config));
     }
 
     if (parts[0] === 'missions') {
