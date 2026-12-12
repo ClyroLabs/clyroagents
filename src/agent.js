@@ -10,6 +10,7 @@
 
 import { chat } from './llm.js';
 import { createTools } from './tools.js';
+import { emptyUsage, addUsage } from './usage.js';
 
 export const TOOL_INSTRUCTIONS = `
 Você usa ferramentas respondendo APENAS com um objeto JSON por mensagem, sem texto fora do JSON.
@@ -54,7 +55,11 @@ function compactTranscript(transcript, maxChars = 100000) {
   return [first, { role: 'user', content: '[histórico antigo resumido pelo sistema para economizar contexto]' }, ...keep];
 }
 
-export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000 }) {
+export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000, onUsage = null, onEvent = null }) {
+  const usage = { role, ...emptyUsage(), providers: [] };
+  const events = [];
+  const recordUsage = (u) => { addUsage(usage, u); const k = `${u.provider || '?'}/${u.model || '?'}`; if (!usage.providers.includes(k)) usage.providers.push(k); if (onUsage) onUsage({ role, ...u }); };
+  const recordEvent = (e) => { const ev = { role, ...e }; events.push(ev); if (onEvent) onEvent(ev); };
   const tools = createTools(workdir);
   const systemPrompt = `${system}\n\n${TOOL_INSTRUCTIONS}`;
   let transcript = [{ role: 'user', content: user }];
@@ -64,9 +69,12 @@ export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50
       system: systemPrompt,
       messages: compactTranscript(transcript, contextChars),
       maxTokens,
+      onUsage: recordUsage,
+      onEvent: recordEvent,
     });
     const action = parseAction(text);
     if (!action || typeof action.action !== 'string') {
+      recordEvent({ type: 'invalid_json', at: new Date().toISOString() });
       transcript.push({ role: 'assistant', content: text });
       transcript.push({
         role: 'user',
@@ -75,7 +83,7 @@ export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50
       continue;
     }
     if (action.action === 'finish') {
-      return { result: action.result ?? {}, steps: step, finished: true };
+      return { result: action.result ?? {}, steps: step, finished: true, usage, events };
     }
     const tool = tools[action.action];
     if (!tool) {
@@ -101,6 +109,7 @@ export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50
     result: null,
     steps: maxSteps,
     finished: false,
+    usage, events,
     error: `Limite de ${maxSteps} passos atingido sem concluir (ação finish não recebida).`,
   };
 }

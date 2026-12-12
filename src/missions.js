@@ -13,6 +13,8 @@ import { sanitizeSecrets } from './config.js';
 import { writeReferences, referenceMeta } from './references.js';
 import { createLlmChain, llmChainInfo } from './llm.js';
 import { resolveTeamMode, teamModeInfo } from './modes.js';
+import { aggregateUsage } from './usage.js';
+import { detectAnomalies } from './monitoring.js';
 
 export { resolveTeamMode };
 
@@ -149,6 +151,7 @@ export class MissionStore {
       references: referencesMeta || [],
       // Segmentação de agentes por natureza da missão (anti-desperdício).
       teamMode: resolveTeamMode(teamMode),
+      usage: null,
       updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
@@ -160,7 +163,8 @@ export class MissionStore {
   }
 
   list() {
-    return [...this.missions.values()].map((m) => ({
+    const all = [...this.missions.values()];
+    return all.map((m) => ({
       id: m.id,
       mission: m.mission,
       repo_url: m.repo_url,
@@ -176,6 +180,12 @@ export class MissionStore {
       deadlineAt: m.deadlineAt || null,
       references: m.references || [],
       teamMode: m.teamMode || 'full',
+      // Monitoramento: usage agregado (sem chaves), motor e anomalias.
+      usage: m.usage || (m.report && m.report.usage) || null,
+      llm: m.llm ? { provider: m.llm.provider || null, model: m.llm.model || null, chain: m.llm.chain || undefined } : null,
+      llm_engines: (m.report && m.report.llm_engines) || null,
+      error: m.error || null,
+      anomalies: detectAnomalies(m, all),
     }));
   }
 
@@ -268,7 +278,9 @@ async function executeMission(store, config, id, llmEngines = null, references =
     }
   }
 
+  const usageTracker = { byAgent: [], events: [] };
   const report = await runTeam({
+    usageTracker,
     llm,
     teamMode: record.teamMode || 'full',
     mission: record.mission,
@@ -285,7 +297,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
   }).catch((err) => ({ status: 'failed', error: sanitizeSecrets(err.message, secrets) }));
 
   if (report.status === 'failed') {
-    await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error });
+    await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error, usage: aggregateUsage(usageTracker.byAgent, usageTracker.events) });
     notifyMissionDone(config, store.get(id)).catch(() => {});
     return;
   }
@@ -323,6 +335,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
     phase: 'report',
     finishedAt: new Date().toISOString(),
     report,
+    usage: report.usage || aggregateUsage(usageTracker.byAgent, usageTracker.events),
   });
   notifyMissionDone(config, store.get(id)).catch(() => {});
 }

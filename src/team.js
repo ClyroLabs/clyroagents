@@ -17,6 +17,7 @@ import { runAgent } from './agent.js';
 import { createTools } from './tools.js';
 import { referencesPrompt } from './references.js';
 import { teamModeInfo } from './modes.js';
+import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
 - Supabase: o time pode ler, editar e gravar, e aprovar mudanças em produção, DESDE QUE não altere nem viole dados sensíveis (documentos pessoais, senhas ou dados sem autorização). Acesso a dados sensíveis só com aprovação do Bruno antes.
@@ -77,7 +78,7 @@ async function listTopLevel(workdir, limit = 200) {
   return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full' }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', usageTracker = null }) {
   const mode = teamModeInfo(teamMode);
   const refsText = referencesPrompt(references);
   const deadlineText = durationDays
@@ -99,7 +100,8 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
       // Commit é melhor esforço: a missão vale mesmo sem ele.
     }
   };
-  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit };
+  const tracker = usageTracker || { byAgent: [], events: [] };
+  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker };
   const lean = mode.id !== 'full';
   ctx.topLevel = await listTopLevel(workdir, lean ? 60 : 200);
 
@@ -122,6 +124,42 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
   }
 }
 
+async function runTracked(ctx, args) {
+  // Acumula ao vivo para não perder a medição se o agente lançar erro
+  // (ex.: limite do provedor no meio da missão).
+  const partial = { role: args.role, ...emptyUsage(), providers: [] };
+  const partialEvents = [];
+  try {
+    const run = await runAgent({
+      ...args,
+      onUsage: (u) => { addUsage(partial, u); const k = `${u.provider || '?'}/${u.model || '?'}`; if (!partial.providers.includes(k)) partial.providers.push(k); },
+      onEvent: (e) => partialEvents.push(e),
+    });
+    if (run.usage) ctx.tracker.byAgent.push(run.usage);
+    if (run.events && run.events.length) ctx.tracker.events.push(...run.events);
+    return run;
+  } catch (err) {
+    if (partial.calls) ctx.tracker.byAgent.push(partial);
+    if (partialEvents.length) ctx.tracker.events.push(...partialEvents);
+    throw err;
+  }
+}
+
+function usageSummary(ctx) {
+  return aggregateUsage(ctx.tracker.byAgent, ctx.tracker.events);
+}
+
+function usageLines(ctx) {
+  const u = usageSummary(ctx);
+  if (!u.calls) return [];
+  const lines = ['', '## Consumo de tokens', '',
+    `- Total: ${u.totalTokens} tokens (entrada ${u.promptTokens} · saída ${u.completionTokens}) em ${u.calls} chamada(s)${u.estimated ? ' — inclui estimativa quando o provedor não retornou usage' : ''}.`];
+  for (const a of u.byAgent) {
+    lines.push(`- ${a.role}: ${a.totalTokens} tokens (${a.calls} chamada(s)${a.providers && a.providers.length ? ` · ${a.providers.join(', ')}` : ''})`);
+  }
+  return lines;
+}
+
 function missionHeader(ctx) {
   const extra = [ctx.refsText, ctx.deadlineText].filter(Boolean).join('\n\n');
   return `Missão: ${ctx.mission}.\n\n${extra ? `${extra}\n\n` : ''}`;
@@ -131,7 +169,7 @@ function missionHeader(ctx) {
 async function runFull(ctx) {
   const { mission, workdir, startedAt, phases } = ctx;
   ctx.setPhase('inspect');
-  const architect = await runAgent({
+  const architect = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto', workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.architect, ctx.maxSteps),
     system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${ctx.rules}`,
@@ -148,7 +186,7 @@ async function runFull(ctx) {
 // ---------- frontend/backend: Arquiteto enxuto → 1 engenheiro → Revisor ----------
 async function runSingleTrack(ctx, workerRole, focus) {
   ctx.setPhase('inspect');
-  const architect = await runAgent({
+  const architect = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto (enxuto)', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.architectLean, ctx.maxSteps),
     system: `Você é o Arquiteto (enxuto) do time agêntico da Clyro. Modo econômico: planeje SOMENTE o escopo de ${focus}, em uma única trilha para um engenheiro. Leia apenas os arquivos relevantes — não explore o repositório inteiro. Responda em pt-BR.\n${ctx.rules}`,
@@ -214,7 +252,7 @@ async function runDirect(ctx, { role, focus, verifyLabel }) {
 // ---------- planning: só Arquiteto, sem alterar código ----------
 async function runPlanning(ctx) {
   ctx.setPhase('inspect');
-  const run = await runAgent({
+  const run = await runTracked(ctx, {
     llm: ctx.llm, role: 'Arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.planner, ctx.maxSteps),
     system: `Você é o Arquiteto do time agêntico da Clyro, em modo SOMENTE PLANEJAMENTO. Produza um plano detalhado e acionável SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Leia só os arquivos relevantes. Responda em pt-BR.\n${ctx.rules}`,
@@ -245,7 +283,7 @@ async function runPlanning(ctx) {
 // ---------- review: só Revisor/QA, auditoria sem implementar ----------
 async function runReview(ctx) {
   ctx.setPhase('verify');
-  const run = await runAgent({
+  const run = await runTracked(ctx, {
     llm: ctx.llm, role: 'Revisor/QA', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.reviewer, ctx.maxSteps),
     system: `Você é o Revisor/QA do time agêntico da Clyro, em modo AUDITORIA. Examine o repositório/branch e aponte problemas com evidências, SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Você pode propor correções no relatório, mas não as implemente. Responda em pt-BR.\n${ctx.rules}`,
@@ -278,7 +316,7 @@ async function runReview(ctx) {
 
 async function runWorker(ctx, track, index, role, { lean = false, focus = '', repairFeedback = '' } = {}) {
   const trackFile = `RELATORIO-TRILHA-${index + 1}.md`;
-  const run = await runAgent({
+  const run = await runTracked(ctx, {
     llm: ctx.llm,
     role: `${role} (Trilha ${index + 1}: ${track.name})`,
     workdir: ctx.workdir, onStep: ctx.onStep,
@@ -304,7 +342,7 @@ async function runWorker(ctx, track, index, role, { lean = false, focus = '', re
 }
 
 async function runVerifier(ctx, results, { light = false, label = 'Revisor/QA' } = {}) {
-  const run = await runAgent({
+  const run = await runTracked(ctx, {
     llm: ctx.llm, role: label, workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(light ? BUDGETS.verifierLight : BUDGETS.verifier, ctx.maxSteps),
     system: `Você é o ${label} do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação.${light ? ' Verificação leve e econômica: foque no essencial — o pedido foi cumprido, arquivos existem, sem segredos, sem sair do escopo.' : ''} Responda em pt-BR.\n${ctx.rules}`,
@@ -353,6 +391,7 @@ async function blockedReport(ctx, reason) {
     `**Motivo:** ${reason}`,
     `**Início:** ${ctx.startedAt}`,
     `**Fim:** ${finishedAt}`,
+    ...usageLines(ctx),
     ``,
     `Nada foi alterado no repositório.`,
   ].join('\n');
@@ -370,6 +409,7 @@ async function blockedReport(ctx, reason) {
     verification: null,
     startedAt: ctx.startedAt,
     finishedAt,
+    usage: usageSummary(ctx),
     report_text: reportText,
   };
 }
@@ -418,6 +458,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     ...(verification.passed && verification.feedback ? ['', verification.feedback] : []),
     ``,
     ...(blockers.length ? ['## Bloqueios', '', ...blockers.map((b) => `- ${b}`), ''] : []),
+    ...usageLines(ctx),
     ...(trackDocs.length ? ['## Detalhes por trilha', '', ...trackDocs] : []),
     ``,
     `Nada fora do escopo foi executado ou alterado; dados sensíveis intactos.`,
@@ -452,6 +493,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     deadlineAt: ctx.deadlineAt,
     startedAt: ctx.startedAt,
     finishedAt,
+    usage: usageSummary(ctx),
     report_text: reportText,
   };
 }

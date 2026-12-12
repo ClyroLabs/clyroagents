@@ -6,6 +6,8 @@
 //
 // A chave nunca aparece em logs ou mensagens de erro.
 
+import { callUsage } from './usage.js';
+
 const FETCH_TIMEOUT_MS = 300000; // 5 min por chamada
 
 function sleep(ms) {
@@ -62,6 +64,9 @@ async function postJson(url, headers, body, secret = '', opts = {}) {
     }
     if (res.ok) return res.json();
     const text = (await res.text().catch(() => '')).slice(0, 500);
+    if (opts.onEvent && (res.status === 429 || res.status >= 500)) {
+      opts.onEvent({ type: res.status === 429 ? 'http_429' : 'http_5xx', status: res.status, at: new Date().toISOString() });
+    }
     lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
     lastError.status = res.status;
     // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado.
@@ -112,16 +117,26 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 },
     );
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
-    if (typeof content === 'string' && content.trim()) return content;
+    if (typeof content === 'string' && content.trim()) {
+      if (opts.onUsage) opts.onUsage({ provider: llm.providerKey || llm.provider, model: llm.model,
+        ...callUsage(data, { system, messages, outputText: content }) });
+      return content;
+    }
     // Quirk confirmado do gpt-oss na Groq: finish_reason=stop, content vazio
     // e a resposta final desviada para reasoning_content. Aproveitar esse
     // texto (a partir da última ação JSON, se houver) em vez de matar a
     // missão; o parser do agente extrai o JSON e, se falhar, pede correção.
     const reasoning = choice?.message?.reasoning_content || choice?.message?.reasoning;
     if (typeof reasoning === 'string' && reasoning.trim()) {
+      if (opts.onEvent) opts.onEvent({ type: 'empty_response', detail: 'content vazio; usado reasoning_content', at: new Date().toISOString() });
+      if (opts.onUsage) opts.onUsage({ provider: llm.providerKey || llm.provider, model: llm.model,
+        ...callUsage(data, { system, messages, outputText: reasoning }) });
       const lastAction = reasoning.lastIndexOf('{"action"');
       return lastAction >= 0 ? reasoning.slice(lastAction) : reasoning;
     }
+    if (opts.onEvent) opts.onEvent({ type: 'empty_response', detail: `finish_reason=${choice?.finish_reason || '?'}`, at: new Date().toISOString() });
+    if (opts.onUsage) opts.onUsage({ provider: llm.providerKey || llm.provider, model: llm.model,
+      ...callUsage(data, { system, messages, outputText: '' }) });
     lastError = new Error(
       `Resposta do LLM sem conteúdo de texto (chat/completions, finish_reason=${choice?.finish_reason || '?'}, reasoning=não).`,
     );
@@ -142,7 +157,10 @@ async function chatAnthropic(llm, { system, messages, maxTokens = 4096 }, opts =
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('');
+  if (opts.onUsage) opts.onUsage({ provider: llm.providerKey || llm.provider, model: llm.model,
+    ...callUsage(data, { system, messages, outputText: text }) });
   if (!text.trim()) {
+    if (opts.onEvent) opts.onEvent({ type: 'empty_response', detail: 'Anthropic Messages', at: new Date().toISOString() });
     throw new Error('Resposta do LLM sem conteúdo de texto (Anthropic Messages).');
   }
   return text;
@@ -182,13 +200,14 @@ async function chatSingle(llm, args, opts) {
 
 // messages: [{ role: 'user' | 'assistant', content: string }] — alternados,
 // começando com 'user'. O system prompt vai separado.
-export async function chat(llm, { system, messages, maxTokens }) {
+export async function chat(llm, { system, messages, maxTokens, onUsage, onEvent }) {
   const args = { system, messages, maxTokens };
+  const hooks = { onUsage, onEvent };
   if (!llm || !Array.isArray(llm.chain) || llm.chain.length <= 1) {
     const single = llm && Array.isArray(llm.chain) ? llm.chain[0] : llm;
-    return chatSingle(single, args, {});
+    return chatSingle(single, args, hooks);
   }
-  const opts = { quickFail: true, max429Attempts: 2, maxOtherAttempts: 2, maxNetworkAttempts: 2 };
+  const opts = { quickFail: true, max429Attempts: 2, maxOtherAttempts: 2, maxNetworkAttempts: 2, ...hooks };
   for (;;) {
     const index = llm._active;
     const engine = llm.chain[index];
