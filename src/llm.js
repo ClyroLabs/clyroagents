@@ -18,17 +18,128 @@ function isRetryableStatus(status) {
   return status === 429 || status >= 500;
 }
 
+// Tempo sugerido pelo provedor num 429: header Retry-After (segundos ou
+// data) ou o "try again in ..." do corpo (formatos da Groq: "8.61s",
+// "1m30s", "500ms"). Retorna ms ou 0 se não houver sugestão.
+export function parseRetryAfterMs(text, headers) {
+  const header = headers && typeof headers.get === 'function'
+    ? headers.get('retry-after')
+    : null;
+  if (header) {
+    const secs = Number(header);
+    if (Number.isFinite(secs) && secs >= 0) return Math.ceil(secs * 1000);
+    const when = Date.parse(header);
+    if (Number.isFinite(when)) return Math.max(0, when - Date.now());
+  }
+  const m = /try again in (?:(\d+)m)?([\d.]+)(ms|s)\b/i.exec(text || '');
+  if (m) {
+    const minutes = m[1] ? Number(m[1]) * 60000 : 0;
+    const rest = m[3].toLowerCase() === 'ms'
+      ? Math.ceil(parseFloat(m[2]))
+      : Math.ceil(parseFloat(m[2]) * 1000);
+    return minutes + rest;
+  }
+  return 0;
+}
+
 // Espera antes de tentar de novo. No 429 (limite do plano gratuito, ex.:
-// Groq 8 mil tokens/min), respeita o "try again in Xs" do provedor e cresce
-// a espera — os 3 engenheiros em paralelo estouram a janela de 1 minuto e
-// precisam se espaçar, senão a missão morre no limite.
-function retryDelayMs(status, text, attempt) {
+// Groq 8 mil tokens/min), respeita o tempo sugerido pelo provedor (+1s de
+// folga e jitter para dessincronizar os engenheiros em paralelo) e cresce
+// a espera — senão a missão morre no limite da janela de 1 minuto.
+function retryDelayMs(status, text, attempt, headers) {
   if (status === 429) {
-    const m = /try again in ([\d.]+)s/i.exec(text || '');
-    const suggested = m ? Math.ceil(parseFloat(m[1]) * 1000) + 1000 : 0;
-    return Math.min(60000, Math.max(suggested, 5000 * attempt));
+    const suggested = parseRetryAfterMs(text, headers);
+    const base = suggested
+      ? suggested + 1000
+      : Math.min(60000, 10000 * attempt);
+    return Math.min(90000, base) + Math.floor(Math.random() * 1000);
   }
   return 2000 * attempt;
+}
+
+// --- Ritmo (pacing) por balde de rate limit -------------------------------
+// A Groq gratuita limita ~8 mil tokens/min por organização/modelo. Sem
+// ritmo, os 3 engenheiros em paralelo disparam juntos, estouram a janela
+// e todos recebem 429. Aqui as chamadas ao mesmo balde (baseUrl+modelo+
+// chave) são serializadas e espaçadas por uma janela deslizante de tokens
+// estimados (prompt + folga de saída). Só vale para a Groq; outros
+// provedores seguem sem ritmo. LLM_TPM_BUDGET / LLM_TPM_WINDOW_MS ajustam
+// (testes usam janela curta).
+const pacingBuckets = new Map();
+
+export function _resetPacingForTests() {
+  pacingBuckets.clear();
+}
+
+function bucketKey(llm) {
+  // Hash simples da chave: o balde é por organização, sem guardar a chave.
+  let h = 0;
+  const key = String(llm.apiKey || '');
+  for (let i = 0; i < key.length; i += 1) h = ((h << 5) - h + key.charCodeAt(i)) | 0;
+  return `${llm.baseUrl || llm.provider}|${llm.model}|${h}`;
+}
+
+function estimateTokens(system, messages) {
+  const chars = String(system || '').length
+    + (messages || []).reduce((sum, m) => sum + String(m.content || '').length, 0);
+  return Math.ceil(chars / 4) + 800; // prompt + folga de saída
+}
+
+async function withPacing(llm, system, messages, fn) {
+  if (!/groq\.com/i.test(llm.baseUrl || '')) return fn();
+  const budget = Number(process.env.LLM_TPM_BUDGET) || 7000;
+  const windowMs = Number(process.env.LLM_TPM_WINDOW_MS) || 60000;
+  const key = bucketKey(llm);
+  let bucket = pacingBuckets.get(key);
+  if (!bucket) {
+    bucket = { queue: Promise.resolve(), reservations: [] };
+    pacingBuckets.set(key, bucket);
+  }
+  const est = estimateTokens(system, messages);
+  const run = async () => {
+    for (;;) {
+      const now = Date.now();
+      bucket.reservations = bucket.reservations.filter((r) => now - r.at < windowMs);
+      const used = bucket.reservations.reduce((sum, r) => sum + r.tokens, 0);
+      // Chamada maior que o orçamento inteiro vai sozinha (janela vazia);
+      // o corte de contexto abaixo mantém o prompt dentro do limite.
+      if (!bucket.reservations.length || used + est <= budget) break;
+      const oldest = bucket.reservations[0];
+      await sleep(Math.max(250, windowMs - (now - oldest.at) + 250));
+    }
+    bucket.reservations.push({ at: Date.now(), tokens: est });
+    return fn();
+  };
+  const result = bucket.queue.then(run, run);
+  bucket.queue = result.then(() => {}, () => {});
+  return result;
+}
+
+// Corte de contexto para baldes apertados (Groq gratuita, TPM 8000): um
+// prompt acima do limite nunca passa, nem esperando. Mantém system + a
+// primeira mensagem (a missão) + as trocas mais recentes que couberem em
+// ~24 mil chars (~6 mil tokens), com marcador do corte.
+export function trimMessagesForBudget(system, messages, maxPromptChars = 24000) {
+  const systemChars = String(system || '').length;
+  const total = systemChars
+    + messages.reduce((sum, m) => sum + String(m.content || '').length, 0);
+  if (total <= maxPromptChars) return messages;
+  const budget = Math.max(4000, maxPromptChars - systemChars);
+  const first = messages[0];
+  const marker = {
+    role: 'user',
+    content: '[histórico antigo cortado pelo sistema para caber no limite de tokens/min do provedor]',
+  };
+  let used = String(first?.content || '').length + marker.content.length;
+  const tail = [];
+  for (let i = messages.length - 1; i >= 1; i -= 1) {
+    const len = String(messages[i].content || '').length;
+    if (used + len > budget && tail.length) break;
+    tail.unshift(messages[i]);
+    used += len;
+    if (used > budget) break;
+  }
+  return [first, marker, ...tail].filter(Boolean);
 }
 
 // Erros dos quais vale trocar de motor (fallback): limite/quota, chave
@@ -44,7 +155,7 @@ export function isRecoverableLlmError(err) {
 async function postJson(url, headers, body, secret = '', opts = {}) {
   const clean = (t) => (secret ? String(t).split(secret).join('[chave omitida]') : String(t));
   let lastError;
-  for (let attempt = 1; attempt <= 8; attempt += 1) {
+  for (let attempt = 1; attempt <= 12; attempt += 1) {
     let res;
     try {
       res = await fetch(url, {
@@ -69,15 +180,19 @@ async function postJson(url, headers, body, secret = '', opts = {}) {
     }
     lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
     lastError.status = res.status;
-    // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado.
-    // Com cadeia de fallback (opts.quickFail), poucas tentativas curtas e
-    // troca de motor em vez de esperar a janela inteira.
+    if (res.status === 429) {
+      lastError.retryAfterMs = parseRetryAfterMs(text, res.headers);
+    }
+    // 429 é transitório (janela de 1 minuto): insistir mais vezes, espaçado
+    // pelo tempo que o provedor sugeriu. Com cadeia de fallback
+    // (opts.quickFail), poucas tentativas e troca de motor — mas se a
+    // cadeia inteira estiver limitada, chat() espera a janela e tenta de
+    // novo em vez de matar a missão (foi o que derrubou o QuantumX).
     const maxAttempts = res.status === 429
-      ? (opts.max429Attempts || 8)
+      ? (opts.max429Attempts || 12)
       : (opts.maxOtherAttempts || 3);
     if (isRetryableStatus(res.status) && attempt < maxAttempts) {
-      const delay = retryDelayMs(res.status, text, attempt);
-      await sleep(opts.quickFail ? Math.min(delay, 15000) : delay);
+      await sleep(retryDelayMs(res.status, text, attempt, res.headers));
       continue;
     }
     throw lastError;
@@ -91,30 +206,39 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 },
   // (quirk conhecido de parsing no lado do provedor). Reduzir o esforço de
   // raciocínio e tentar de novo resolve na maioria dos casos.
   const isReasoningModel = /gpt-oss|deepseek-r1|qwen3/i.test(llm.model || '');
+  const isGroq = /groq\.com/i.test(llm.baseUrl || '');
   // Modelo de raciocínio gasta tokens pensando antes de responder; com teto
   // baixo (4096) o raciocínio consome tudo e o conteúdo final vem vazio
   // (finish_reason=length) — foi o que derrubou a fase do revisor, cujo
-  // prompt é o maior. Dar folga de saída para esses modelos.
-  const effectiveMaxTokens = isReasoningModel ? Math.max(maxTokens, 8192) : maxTokens;
+  // prompt é o maior. Dar folga de saída, mas sem estourar o TPM apertado
+  // da Groq gratuita (teto de 6144 lá; 8192 nos demais).
+  const effectiveMaxTokens = isReasoningModel
+    ? Math.min(Math.max(maxTokens, 4096), isGroq ? 6144 : 8192)
+    : maxTokens;
+  // Prompt maior que o TPM nunca passa na Groq gratuita: cortar o
+  // histórico para caber na janela antes de chamar.
+  const effectiveMessages = isGroq
+    ? trimMessagesForBudget(system, messages)
+    : messages;
   let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
   // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
   // parâmetros a partir da 3ª tentativa costuma destravar.
   const maxEmptyAttempts = opts.quickFail ? 2 : 5;
   for (let attempt = 1; attempt <= maxEmptyAttempts; attempt += 1) {
     const vary = attempt >= 3;
-    const data = await postJson(
+    const data = await withPacing(llm, system, effectiveMessages, () => postJson(
       url,
       { Authorization: `Bearer ${llm.apiKey}` },
       {
         model: llm.model,
-        messages: [{ role: 'system', content: system }, ...messages],
+        messages: [{ role: 'system', content: system }, ...effectiveMessages],
         temperature: vary ? 0.5 : 0.2,
         max_tokens: effectiveMaxTokens,
         ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
       },
       llm.apiKey,
       opts,
-    );
+    ));
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
     if (typeof content === 'string' && content.trim()) {
@@ -208,6 +332,11 @@ export async function chat(llm, { system, messages, maxTokens, onUsage, onEvent 
     return chatSingle(single, args, hooks);
   }
   const opts = { quickFail: true, max429Attempts: 2, maxOtherAttempts: 2, maxNetworkAttempts: 2, ...hooks };
+  // 429 é janela de 1 minuto, não falha definitiva: se a cadeia inteira
+  // estiver limitada, esperar o tempo sugerido (com escalada) e tentar de
+  // novo, por várias rodadas. Sem isso a missão morria em ~23s no limite
+  // da Groq gratuita mesmo com a janela prestes a liberar (QuantumX).
+  let rateLimitRounds = 0;
   for (;;) {
     const index = llm._active;
     const engine = llm.chain[index];
@@ -215,6 +344,17 @@ export async function chat(llm, { system, messages, maxTokens, onUsage, onEvent 
       return await chatSingle(engine, args, opts);
     } catch (err) {
       const hasNext = index < llm.chain.length - 1;
+      if (err.status === 429 && !hasNext && rateLimitRounds < 12) {
+        rateLimitRounds += 1;
+        const suggested = err.retryAfterMs ? err.retryAfterMs + 1000 : 0;
+        const wait = Math.min(90000, Math.max(suggested, 15000 * rateLimitRounds))
+          + Math.floor(Math.random() * 1000);
+        if (hooks.onEvent) {
+          hooks.onEvent({ type: 'rate_limit_wait', detail: `aguardando ${Math.round(wait / 1000)}s (rodada ${rateLimitRounds})`, at: new Date().toISOString() });
+        }
+        await sleep(wait);
+        continue;
+      }
       if (!hasNext || !isRecoverableLlmError(err)) throw err;
       if (llm._active === index) {
         llm._active = index + 1;
