@@ -16,6 +16,7 @@ import { resolveTeamMode, teamModeInfo, resolveEffortLevel, combinedEstimatePct 
 import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 import { detectAnomalies } from './monitoring.js';
 import { extractLearnings, containsSecret, MEMORY_TYPE_LABELS } from './memory.js';
+import { parseGithubRepo, sanitize } from './publish.js';
 
 export { resolveTeamMode, resolveEffortLevel };
 
@@ -212,7 +213,16 @@ export class MissionStore {
   }
 }
 
-async function cloneRepo(record, { allowLocalRepos }) {
+// Repositório privado do GitHub (ex.: QuantumX) não clona sem autenticação.
+// Reusa o GIT_PUSH_TOKEN (fine-grained, todos os repos da org) só no clone;
+// a URL limpa é restaurada logo depois para o token nunca ficar no
+// .git/config acessível aos agentes.
+export function cloneUrlFor(repoUrl, token) {
+  const gh = token ? parseGithubRepo(repoUrl) : null;
+  return gh ? `https://x-access-token:${token}@github.com/${gh.owner}/${gh.repo}.git` : repoUrl;
+}
+
+async function cloneRepo(record, { allowLocalRepos, gitPushToken = '' }) {
   if (!validateRepoUrl(record.repo_url, { allowLocal: allowLocalRepos })) {
     throw new Error(`URL de repositório inválida: ${record.repo_url}`);
   }
@@ -221,8 +231,15 @@ async function cloneRepo(record, { allowLocalRepos }) {
   // commits da missão e pode precisar de rebase sobre a branch atual.
   const args = ['clone'];
   if (record.branch) args.push('--branch', record.branch);
-  args.push(record.repo_url, record.workdir);
-  await runExecFile('git', args, {});
+  args.push(cloneUrlFor(record.repo_url, gitPushToken), record.workdir);
+  try {
+    await runExecFile('git', args, { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  } catch (err) {
+    throw new Error(sanitize(err.message, [gitPushToken]));
+  }
+  if (gitPushToken && parseGithubRepo(record.repo_url)) {
+    await gitIn(record.workdir, ['remote', 'set-url', 'origin', record.repo_url]).catch(() => {});
+  }
 }
 
 export async function commitIfChanged(workdir, message, { gitUserName, gitUserEmail }) {
@@ -276,7 +293,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
   await store.update(id, { status: 'running', startedAt, phase: 'clone' });
 
   try {
-    await cloneRepo(record, { allowLocalRepos: config.allowLocalRepos });
+    await cloneRepo(record, { allowLocalRepos: config.allowLocalRepos, gitPushToken: config.publish?.gitPushToken || '' });
     const baseSha = (await gitIn(record.workdir, ['rev-parse', 'HEAD'])).trim();
     const baseBranch = (await gitIn(record.workdir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
