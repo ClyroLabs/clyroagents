@@ -128,3 +128,54 @@ test('pacing serializa e espaça chamadas ao mesmo balde Groq', async () => {
     _resetPacingForTests();
   }
 });
+
+test('HTTP 413 (TPM) troca para o próximo motor da cadeia (Gemini)', async () => {
+  const originalFetch = globalThis.fetch;
+  _resetPacingForTests();
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('groq')) {
+      return { ok: false, status: 413, headers: { get: () => null },
+        text: async () => 'Request too large for model on tokens per minute (TPM): Limit 8000, Requested 25637' };
+    }
+    return okResponse();
+  };
+  try {
+    const llm = createLlmChain(resolveMissionLlmChain([
+      { provider: 'groq', api_key: 'k1' },
+      { provider: 'gemini', api_key: 'k2' },
+      { provider: 'openrouter', api_key: 'k3' },
+    ]));
+    const out = await chat(llm, { system: 's', messages: [{ role: 'user', content: 'x'.repeat(60000) }] });
+    assert.match(out, /finish/);
+    assert.equal(llm._active, 1);
+    assert.equal(llm._switches[0].reason, 'HTTP 413');
+  } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});
+
+test('mensagem única gigante é truncada dentro do teto', () => {
+  const trimmed = trimMessagesForBudget('sys', [
+    { role: 'user', content: 'MISSÃO ' + 'a'.repeat(50000) },
+    { role: 'user', content: 'RESULTADO ' + 'b'.repeat(80000) },
+  ]);
+  const total = trimmed.reduce((s, m) => s + m.content.length, 0);
+  assert.ok(total <= 14000, `total=${total}`);
+});
+
+test('413 sem cadeia: corta contexto e tenta de novo no mesmo motor', async () => {
+  const originalFetch = globalThis.fetch;
+  _resetPacingForTests();
+  let calls = 0; const sizes = [];
+  globalThis.fetch = async (url, init) => {
+    calls += 1;
+    sizes.push(JSON.parse(init.body).messages.reduce((s, m) => s + m.content.length, 0));
+    if (calls === 1) return { ok: false, status: 413, headers: { get: () => null },
+      text: async () => 'Request too large on tokens per minute (TPM)' };
+    return okResponse();
+  };
+  try {
+    const llm = createLlmChain(resolveMissionLlmChain([{ provider: 'groq', api_key: 'k1' }]));
+    const out = await chat(llm, { system: 's', messages: [{ role: 'user', content: 'x'.repeat(60000) }] });
+    assert.match(out, /finish/);
+    assert.ok(sizes[1] < sizes[0], `segundo pedido deveria ser menor: ${sizes}`);
+  } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});

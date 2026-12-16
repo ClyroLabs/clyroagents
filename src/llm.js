@@ -119,25 +119,42 @@ async function withPacing(llm, system, messages, fn) {
 // prompt acima do limite nunca passa, nem esperando. Mantém system + a
 // primeira mensagem (a missão) + as trocas mais recentes que couberem em
 // ~24 mil chars (~6 mil tokens), com marcador do corte.
-export function trimMessagesForBudget(system, messages, maxPromptChars = 24000) {
+const CUT_MARK = '\n[...cortado pelo sistema para caber no limite de tokens/min do provedor...]';
+function truncateContent(content, maxChars) {
+  const text = String(content || '');
+  if (text.length <= maxChars) return text;
+  if (maxChars <= CUT_MARK.length + 200) return text.slice(0, Math.max(0, maxChars));
+  // Mantém início (instrução/contexto) e fim (resultado mais recente).
+  const keep = maxChars - CUT_MARK.length;
+  const head = Math.floor(keep * 0.4);
+  return text.slice(0, head) + CUT_MARK + text.slice(text.length - (keep - head));
+}
+
+export function trimMessagesForBudget(system, messages, maxPromptChars = 14000) {
   const systemChars = String(system || '').length;
   const total = systemChars
     + messages.reduce((sum, m) => sum + String(m.content || '').length, 0);
   if (total <= maxPromptChars) return messages;
-  const budget = Math.max(4000, maxPromptChars - systemChars);
-  const first = messages[0];
+  const budget = Math.max(3000, maxPromptChars - systemChars);
   const marker = {
     role: 'user',
     content: '[histórico antigo cortado pelo sistema para caber no limite de tokens/min do provedor]',
   };
+  // Primeira mensagem (a missão) limitada a 40% do orçamento; o resto vai
+  // para as trocas recentes, truncando mensagens individuais gigantes
+  // (ex.: leitura de arquivo) — sem isso uma única mensagem estourava o
+  // TPM mesmo com o corte (HTTP 413, requested 25637 > limite 8000).
+  const first = messages[0]
+    ? { ...messages[0], content: truncateContent(messages[0].content, Math.floor(budget * 0.4)) }
+    : null;
   let used = String(first?.content || '').length + marker.content.length;
   const tail = [];
-  for (let i = messages.length - 1; i >= 1; i -= 1) {
-    const len = String(messages[i].content || '').length;
-    if (used + len > budget && tail.length) break;
-    tail.unshift(messages[i]);
-    used += len;
-    if (used > budget) break;
+  for (let i = messages.length - 1; i >= 1 && used < budget; i -= 1) {
+    const room = budget - used;
+    if (room < 400 && tail.length) break;
+    const content = truncateContent(messages[i].content, room);
+    tail.unshift({ ...messages[i], content });
+    used += content.length;
   }
   return [first, marker, ...tail].filter(Boolean);
 }
@@ -146,10 +163,10 @@ export function trimMessagesForBudget(system, messages, maxPromptChars = 24000) 
 // recusada, modelo inexistente, falha do provedor ou de rede.
 export function isRecoverableLlmError(err) {
   const status = err && err.status;
-  if ([401, 402, 403, 404, 408, 429].includes(status)) return true;
+  if ([401, 402, 403, 404, 408, 413, 429].includes(status)) return true;
   if (typeof status === 'number' && status >= 500) return true;
   const msg = String((err && err.message) || err || '');
-  return /rate limit|quota|limite|too many requests|insufficient|overloaded|sem conteúdo|falha de rede/i.test(msg);
+  return /rate limit|quota|limite|too many requests|insufficient|overloaded|sem conteúdo|falha de rede|request too large|tokens per minute|tool_choice/i.test(msg);
 }
 
 async function postJson(url, headers, body, secret = '', opts = {}) {
@@ -175,8 +192,8 @@ async function postJson(url, headers, body, secret = '', opts = {}) {
     }
     if (res.ok) return res.json();
     const text = (await res.text().catch(() => '')).slice(0, 500);
-    if (opts.onEvent && (res.status === 429 || res.status >= 500)) {
-      opts.onEvent({ type: res.status === 429 ? 'http_429' : 'http_5xx', status: res.status, at: new Date().toISOString() });
+    if (opts.onEvent && (res.status === 429 || res.status === 413 || res.status >= 500)) {
+      opts.onEvent({ type: res.status === 429 ? 'http_429' : res.status === 413 ? 'http_413' : 'http_5xx', status: res.status, at: new Date().toISOString() });
     }
     lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
     lastError.status = res.status;
@@ -212,33 +229,55 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 },
   // (finish_reason=length) — foi o que derrubou a fase do revisor, cujo
   // prompt é o maior. Dar folga de saída, mas sem estourar o TPM apertado
   // da Groq gratuita (teto de 6144 lá; 8192 nos demais).
-  const effectiveMaxTokens = isReasoningModel
-    ? Math.min(Math.max(maxTokens, 4096), isGroq ? 6144 : 8192)
-    : maxTokens;
+  // Groq gratuita: TPM 8000 conta prompt + max_tokens. Prompt cortado a
+  // ~14k chars (~4k tokens) + saída até 3072 fica abaixo do limite; o teto
+  // antigo (6144) somado ao prompt estourava e gerava HTTP 413.
+  const effectiveMaxTokens = isGroq
+    ? Math.min(Math.max(maxTokens, 2048), 3072)
+    : (isReasoningModel ? Math.min(Math.max(maxTokens, 4096), 8192) : maxTokens);
   // Prompt maior que o TPM nunca passa na Groq gratuita: cortar o
   // histórico para caber na janela antes de chamar.
   const effectiveMessages = isGroq
     ? trimMessagesForBudget(system, messages)
     : messages;
   let lastError = new Error('Resposta do LLM sem conteúdo de texto (chat/completions).');
+  let trimBudget = 14000;
+  let currentMessages = effectiveMessages;
+  let currentMaxTokens = effectiveMaxTokens;
   // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
   // parâmetros a partir da 3ª tentativa costuma destravar.
   const maxEmptyAttempts = opts.quickFail ? 2 : 5;
-  for (let attempt = 1; attempt <= maxEmptyAttempts; attempt += 1) {
+  for (let attempt = 1; attempt <= maxEmptyAttempts + 3; attempt += 1) {
     const vary = attempt >= 3;
-    const data = await withPacing(llm, system, effectiveMessages, () => postJson(
-      url,
-      { Authorization: `Bearer ${llm.apiKey}` },
-      {
-        model: llm.model,
-        messages: [{ role: 'system', content: system }, ...effectiveMessages],
-        temperature: vary ? 0.5 : 0.2,
-        max_tokens: effectiveMaxTokens,
-        ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
-      },
-      llm.apiKey,
-      opts,
-    ));
+    let data;
+    try {
+      data = await withPacing(llm, system, currentMessages, () => postJson(
+        url,
+        { Authorization: `Bearer ${llm.apiKey}` },
+        {
+          model: llm.model,
+          messages: [{ role: 'system', content: system }, ...currentMessages],
+          temperature: vary ? 0.5 : 0.2,
+          max_tokens: currentMaxTokens,
+          ...(isReasoningModel && !vary ? { reasoning_effort: 'low' } : {}),
+        },
+        llm.apiKey,
+        opts,
+      ));
+    } catch (err) {
+      // 413 = pedido maior que o TPM: cortar pela metade e tentar de novo
+      // neste motor antes de desistir/trocar. Com cadeia (quickFail), uma
+      // redução só — se ainda estourar, o próximo motor assume.
+      const maxTrimRetries = opts.quickFail ? 1 : 3;
+      if (err.status === 413 && attempt <= maxTrimRetries && trimBudget > 4000) {
+        trimBudget = Math.floor(trimBudget / 2);
+        currentMessages = trimMessagesForBudget(system, messages, trimBudget);
+        currentMaxTokens = Math.max(1024, Math.floor(currentMaxTokens / 2));
+        if (opts.onEvent) opts.onEvent({ type: 'context_trim_retry', detail: `HTTP 413; novo teto ${trimBudget} chars`, at: new Date().toISOString() });
+        continue;
+      }
+      throw err;
+    }
     const choice = data?.choices?.[0];
     const content = choice?.message?.content;
     if (typeof content === 'string' && content.trim()) {
