@@ -204,6 +204,13 @@ export class MissionStore {
     }));
   }
 
+  async cancel(id) {
+    const record = this.missions.get(id);
+    if (!record) { const e=new Error('Missão não encontrada.'); e.status=404; throw e; }
+    if (record.status !== 'queued') { const e=new Error('Só é possível cancelar missão na fila.'); e.status=409; throw e; }
+    return this.update(id, { status:'cancelled', phase:'cancelada', finishedAt:new Date().toISOString(), error:'Missão cancelada pelo usuário antes de iniciar.' });
+  }
+
   async update(id, patch) {
     const record = this.missions.get(id);
     if (!record) return null;
@@ -288,7 +295,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
   const secrets = engines.map((e) => e.apiKey).filter(Boolean);
   const llm = engines.length ? createLlmChain(engines) : config.llm;
   const record = store.get(id);
-  if (!record) return;
+  if (!record || record.status === 'cancelled') return;
   const startedAt = new Date().toISOString();
   await store.update(id, { status: 'running', startedAt, phase: 'clone' });
 

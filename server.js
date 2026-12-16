@@ -236,6 +236,11 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      if (req.method === 'POST' && parts.length === 3 && parts[2] === 'cancel') {
+        try { const m = await store.cancel(parts[1]); return sendJson(res, 200, { id: m.id, status: m.status }); }
+        catch (err) { return sendJson(res, err.status || 500, { error: err.message }); }
+      }
+
       if (req.method === 'POST' && parts.length === 3 && parts[2] === 'reject') {
         let body = {};
         try { body = await readBody(req); } catch { /* corpo é opcional */ }
