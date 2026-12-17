@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { resolveMissionLlmChain } from '../src/config.js';
 import {
   chat, createLlmChain, parseRetryAfterMs, trimMessagesForBudget, _resetPacingForTests,
+  isToolChoiceError, salvageFailedGeneration, isRecoverableLlmError,
 } from '../src/llm.js';
 
 const okResponse = (content = '{"action":"finish","result":{}}') => ({
@@ -178,4 +179,79 @@ test('413 sem cadeia: corta contexto e tenta de novo no mesmo motor', async () =
     assert.match(out, /finish/);
     assert.ok(sizes[1] < sizes[0], `segundo pedido deveria ser menor: ${sizes}`);
   } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});
+
+// Regressão 17/12/2026 (QuantumX): Groq devolveu HTTP 400
+// "Tool choice is none, but model called a tool" com failed_generation
+// repo_browser.open_file e a missão morreu (último motor da cadeia).
+const toolChoice400 = (failedGeneration) => ({
+  ok: false, status: 400,
+  headers: { get: () => null },
+  text: async () => JSON.stringify({ error: {
+    message: 'Tool choice is none, but model called a tool',
+    type: 'invalid_request_error', code: 'tool_use_failed',
+    failed_generation: failedGeneration,
+  } }),
+});
+
+test('400 tool_choice: aproveita failed_generation como ação read_file', async () => {
+  const originalFetch = globalThis.fetch;
+  _resetPacingForTests();
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return toolChoice400('{"name": "repo_browser.open_file", "arguments": {"path":"cqlm-prototype/benchmark/diagnostics.py","line_start":1,"line_end":200}}');
+  };
+  try {
+    const llm = createLlmChain(resolveMissionLlmChain([{ provider: 'groq', api_key: 'k1' }]));
+    const out = await chat(llm, { system: 's', messages: [{ role: 'user', content: 'leia' }] });
+    assert.deepEqual(JSON.parse(out), { action: 'read_file', path: 'cqlm-prototype/benchmark/diagnostics.py' });
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});
+
+test('400 tool_choice sem mapeamento: retenta no mesmo motor com correção', async () => {
+  const originalFetch = globalThis.fetch;
+  _resetPacingForTests();
+  let calls = 0; let secondBody = null;
+  globalThis.fetch = async (url, init) => {
+    calls += 1;
+    if (calls === 1) return toolChoice400('{"name": "web.search", "arguments": {"q":"x"}}');
+    secondBody = JSON.parse(init.body);
+    return okResponse();
+  };
+  try {
+    const llm = createLlmChain(resolveMissionLlmChain([{ provider: 'groq', api_key: 'k1' }]));
+    const out = await chat(llm, { system: 's', messages: [{ role: 'user', content: 'oi' }] });
+    assert.match(out, /finish/);
+    assert.equal(calls, 2);
+    assert.match(JSON.stringify(secondBody.messages), /NÃO use tool calls/);
+  } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});
+
+test('400 tool_choice persistente troca de motor na cadeia', async () => {
+  const originalFetch = globalThis.fetch;
+  _resetPacingForTests();
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('groq')) return toolChoice400('lixo não-json');
+    return okResponse();
+  };
+  try {
+    const llm = createLlmChain(resolveMissionLlmChain([
+      { provider: 'groq', api_key: 'k1' },
+      { provider: 'gemini', api_key: 'k2' },
+    ]));
+    const out = await chat(llm, { system: 's', messages: [{ role: 'user', content: 'oi' }] });
+    assert.match(out, /finish/);
+    assert.equal(llm._active, 1);
+    assert.equal(llm._switches[0].reason, 'HTTP 400');
+  } finally { globalThis.fetch = originalFetch; _resetPacingForTests(); }
+});
+
+test('salvage/isToolChoiceError/isRecoverable cobrem o erro exato', () => {
+  const err = Object.assign(new Error('LLM respondeu HTTP 400: {"error":{"message":"Tool choice is none, but model called a tool","code":"tool_use_failed"}}'), { status: 400 });
+  assert.equal(isToolChoiceError(err), true);
+  assert.equal(isRecoverableLlmError(err), true);
+  assert.equal(salvageFailedGeneration('{"action":"finish","result":{}}'), '{"action":"finish","result":{}}');
+  assert.equal(salvageFailedGeneration('não json'), null);
 });

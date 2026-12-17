@@ -23,6 +23,7 @@ Formato das ações (uma por mensagem):
   {"action":"git","args":["status"]}
   {"action":"finish","result":{...resultado final em JSON...}}
 Regras de uso:
+- NUNCA emita chamadas de ferramenta nativas (tool calls, functions.*, repo_browser.*): nenhuma ferramenta está declarada. A única forma de agir é o objeto JSON de texto acima.
 - Todos os caminhos são relativos à raiz do repositório. Nunca use caminhos absolutos.
 - Leia os arquivos relevantes antes de mudar qualquer coisa.
 - Nunca tente ler, listar ou escrever arquivos .env / .env.local, nem relatórios trivy_report*.txt — eles são bloqueados.

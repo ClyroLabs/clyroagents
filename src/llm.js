@@ -166,7 +166,61 @@ export function isRecoverableLlmError(err) {
   if ([401, 402, 403, 404, 408, 413, 429].includes(status)) return true;
   if (typeof status === 'number' && status >= 500) return true;
   const msg = String((err && err.message) || err || '');
-  return /rate limit|quota|limite|too many requests|insufficient|overloaded|sem conteúdo|falha de rede|request too large|tokens per minute|tool_choice/i.test(msg);
+  return /rate limit|quota|limite|too many requests|insufficient|overloaded|sem conteúdo|falha de rede|request too large|tokens per minute|tool_choice|tool_use_failed/i.test(msg);
+}
+
+// HTTP 400 "Tool choice is none, but model called a tool" (Groq/gpt-oss):
+// o modelo emite uma tool call NATIVA (ex.: repo_browser.open_file) embora
+// nenhuma ferramenta tenha sido declarada — o agente usa ações em JSON de
+// texto. O provedor devolve a intenção em error.failed_generation; dá para
+// aproveitar convertendo para a ação JSON equivalente em vez de matar a
+// missão (era o desfecho quando esse motor era o último da cadeia).
+export function isToolChoiceError(err) {
+  const msg = String((err && err.message) || err || '');
+  return err?.status === 400 && /tool_choice|tool_use_failed|model called a tool/i.test(msg);
+}
+
+const TOOL_ALIASES = {
+  open_file: 'read_file', read_file: 'read_file', view_file: 'read_file',
+  list_files: 'list_files', list_directory: 'list_files', list_dir: 'list_files',
+  write_file: 'write_file', create_file: 'write_file',
+  edit_file: 'edit_file',
+  exec: 'exec', run_command: 'exec', shell: 'exec', bash: 'exec',
+  git: 'git', finish: 'finish',
+};
+
+export function salvageFailedGeneration(failed) {
+  if (!failed || typeof failed !== 'string') return null;
+  let parsed;
+  try { parsed = JSON.parse(failed); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (typeof parsed.action === 'string') return JSON.stringify(parsed);
+  const rawName = String(parsed.name || parsed.tool || '');
+  const shortName = rawName.split('.').pop().trim().toLowerCase();
+  const action = TOOL_ALIASES[shortName];
+  if (!action) return null;
+  let args = parsed.arguments ?? parsed.args ?? parsed.parameters ?? {};
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (!args || typeof args !== 'object') args = {};
+  const out = { action };
+  if (action === 'read_file' || action === 'write_file' || action === 'edit_file') {
+    if (!args.path) return null;
+    out.path = args.path;
+    if (action === 'write_file') out.content = String(args.content ?? '');
+    if (action === 'edit_file') { out.old_text = args.old_text; out.new_text = args.new_text; }
+  } else if (action === 'list_files') {
+    out.path = args.path || args.directory || '.';
+  } else if (action === 'exec') {
+    if (!args.command) return null;
+    out.command = args.command;
+  } else if (action === 'git') {
+    out.args = Array.isArray(args.args) ? args.args : [String(args.command || 'status')];
+  } else if (action === 'finish') {
+    out.result = args.result ?? args;
+  }
+  return JSON.stringify(out);
 }
 
 async function postJson(url, headers, body, secret = '', opts = {}) {
@@ -191,12 +245,23 @@ async function postJson(url, headers, body, secret = '', opts = {}) {
       throw lastError;
     }
     if (res.ok) return res.json();
-    const text = (await res.text().catch(() => '')).slice(0, 500);
+    const rawText = await res.text().catch(() => '');
+    const text = rawText.slice(0, 500);
     if (opts.onEvent && (res.status === 429 || res.status === 413 || res.status >= 500)) {
       opts.onEvent({ type: res.status === 429 ? 'http_429' : res.status === 413 ? 'http_413' : 'http_5xx', status: res.status, at: new Date().toISOString() });
     }
     lastError = new Error(clean(`LLM respondeu HTTP ${res.status}: ${text || '(sem corpo)'}`));
     lastError.status = res.status;
+    // Preserva a geração que falhou (tool call nativa) para aproveitamento;
+    // o corpo completo pode passar dos 500 chars da mensagem de erro.
+    try {
+      const body = JSON.parse(rawText);
+      const failed = body?.error?.failed_generation;
+      if (typeof failed === 'string' && failed) {
+        lastError.failedGeneration = clean(failed).slice(0, 20000);
+      }
+      if (body?.error?.code) lastError.code = body.error.code;
+    } catch { /* corpo não-JSON: segue só com a mensagem */ }
     if (res.status === 429) {
       lastError.retryAfterMs = parseRetryAfterMs(text, res.headers);
     }
@@ -247,8 +312,10 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 },
   // A resposta vazia do gpt-oss às vezes vem em sequência; variar os
   // parâmetros a partir da 3ª tentativa costuma destravar.
   const maxEmptyAttempts = opts.quickFail ? 2 : 5;
-  for (let attempt = 1; attempt <= maxEmptyAttempts + 3; attempt += 1) {
-    const vary = attempt >= 3;
+  let toolChoiceRetries = 0;
+  let forceVary = false;
+  for (let attempt = 1; attempt <= maxEmptyAttempts + 6; attempt += 1) {
+    const vary = attempt >= 3 || forceVary;
     let data;
     try {
       data = await withPacing(llm, system, currentMessages, () => postJson(
@@ -275,6 +342,28 @@ async function chatOpenAiCompatible(llm, { system, messages, maxTokens = 4096 },
         currentMaxTokens = Math.max(1024, Math.floor(currentMaxTokens / 2));
         if (opts.onEvent) opts.onEvent({ type: 'context_trim_retry', detail: `HTTP 413; novo teto ${trimBudget} chars`, at: new Date().toISOString() });
         continue;
+      }
+      // 400 tool_choice: aproveitar a intenção da tool call nativa como
+      // ação JSON; se não der para mapear, retentar neste motor com
+      // correção explícita (vale mesmo sendo o último da cadeia). Só
+      // depois das retentativas o erro sobe e a cadeia troca de motor.
+      if (isToolChoiceError(err)) {
+        const salvaged = salvageFailedGeneration(err.failedGeneration);
+        if (salvaged) {
+          if (opts.onEvent) opts.onEvent({ type: 'tool_choice_salvaged', detail: salvaged.slice(0, 120), at: new Date().toISOString() });
+          return salvaged;
+        }
+        const maxToolRetries = opts.quickFail ? 1 : 3;
+        if (toolChoiceRetries < maxToolRetries) {
+          toolChoiceRetries += 1;
+          forceVary = true;
+          currentMessages = [...currentMessages, {
+            role: 'user',
+            content: 'ERRO: você emitiu uma chamada de ferramenta nativa, mas nenhuma ferramenta está declarada nesta conversa. NÃO use tool calls, functions.* nem repo_browser.*. Responda APENAS com um objeto JSON de texto no formato {"action":"read_file","path":"..."} (ou outra ação válida: list_files, write_file, edit_file, exec, git, finish).',
+          }];
+          if (opts.onEvent) opts.onEvent({ type: 'tool_choice_retry', detail: `retentativa ${toolChoiceRetries} com correção`, at: new Date().toISOString() });
+          continue;
+        }
       }
       throw err;
     }
