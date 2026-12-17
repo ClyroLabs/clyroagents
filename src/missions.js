@@ -91,36 +91,52 @@ export class MissionStore {
     // Missão que estava na fila/rodando quando o serviço caiu não retoma:
     // marca como interrompida para não ficar "em execução" para sempre.
     for (const m of this.missions.values()) {
-      if (m.status === 'queued' || m.status === 'running') {
-        m.status = 'failed';
-        m.phase = m.phase || 'interrompida';
+      if (m.status === 'running') {
+        // Com checkpoint (patch) o trabalho parcial vai para revisão e pode
+        // ser aprovado/publicado; sem nada, falha honesta. Queued NÃO morre:
+        // o servidor re-enfileira na subida (motor da plataforma, pois as
+        // chaves do cliente nunca são persistidas).
+        const hasWork = Boolean(m.patch);
+        m.status = hasWork ? 'blocked' : 'failed';
+        m.phase = 'interrompida';
         m.finishedAt = m.finishedAt || new Date().toISOString();
-        m.error = m.error || 'Missão interrompida por reinício do serviço. Crie uma nova missão para tentar de novo.';
+        m.error = hasWork
+          ? 'Missão interrompida por reinício do serviço; trabalho parcial preservado para revisão.'
+          : 'Missão interrompida por reinício do serviço antes de produzir alterações.';
+        if (hasWork && !m.report) m.report = { status: 'blocked', summary: m.error, report_text: m.error, files_changed: m.checkpointFiles || [] };
       }
     }
   }
 
-  async save() {
-    const tmp = `${this.file}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify([...this.missions.values()], null, 2), 'utf8');
-    await fs.rename(tmp, this.file);
-    if (this.supabase && this.missions.size) {
-      try {
-        const rows = [...this.missions.values()].map((record) => ({
-          id: record.id,
-          record,
-          updated_at: record.updatedAt || new Date().toISOString(),
-        }));
-        const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
-          method: 'POST',
-          headers: this.supabaseHeaders({ Prefer: 'resolution=merge-duplicates' }),
-          body: JSON.stringify(rows),
-        });
-        if (!res.ok) console.error(`Supabase panel_missions: HTTP ${res.status} ao salvar missões.`);
-      } catch (err) {
-        console.error(`Supabase panel_missions inacessível ao salvar: ${err.message}`);
+  async save(onlyId = null) {
+    // Serializa gravações: updates concorrentes (fase, checkpoint, publish)
+    // não podem se sobrescrever nem reenviar TODAS as missões ao Supabase
+    // (payload gigante com patches estourava e a falha era silenciosa).
+    const run = async () => {
+      const tmp = `${this.file}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify([...this.missions.values()], null, 2), 'utf8');
+      await fs.rename(tmp, this.file);
+      if (!this.supabase) return;
+      const records = onlyId ? [this.missions.get(onlyId)].filter(Boolean) : [...this.missions.values()];
+      for (const record of records) {
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
+              method: 'POST',
+              headers: this.supabaseHeaders({ Prefer: 'resolution=merge-duplicates' }),
+              body: JSON.stringify([{ id: record.id, record, updated_at: record.updatedAt || new Date().toISOString() }]),
+            });
+            if (res.ok) break;
+            console.error(`Supabase panel_missions: HTTP ${res.status} ao salvar ${record.id} (tentativa ${attempt}).`);
+          } catch (err) {
+            console.error(`Supabase panel_missions inacessível ao salvar ${record.id}: ${err.message}`);
+          }
+          if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
+        }
       }
-    }
+    };
+    this._saveQueue = (this._saveQueue || Promise.resolve()).then(run, run);
+    return this._saveQueue;
   }
 
   create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [] }) {
@@ -215,7 +231,7 @@ export class MissionStore {
     const record = this.missions.get(id);
     if (!record) return null;
     Object.assign(record, patch, { updatedAt: new Date().toISOString() });
-    await this.save();
+    await this.save(id);
     return record;
   }
 }
@@ -259,7 +275,21 @@ export async function commitIfChanged(workdir, message, { gitUserName, gitUserEm
   return hash;
 }
 
-export async function diffText(workdir, baseSha) {
+export async function capturePatch(record, config, secrets = []) {
+  try {
+    await commitIfChanged(record.workdir, `Checkpoint Strata ${record.id}`, config).catch(() => null);
+    const raw = record.baseSha ? await gitIn(record.workdir, ['diff', '--binary', `${record.baseSha}..HEAD`]) : '';
+    const files = record.baseSha
+      ? (await gitIn(record.workdir, ['diff', '--name-only', `${record.baseSha}..HEAD`]).catch(() => '')).split('\n').filter(Boolean)
+      : [];
+    return { patch: raw && raw.length <= 8_000_000 ? sanitizeSecrets(raw, secrets) : (raw ? record.patch || null : null),
+      patchTooLarge: raw.length > 8_000_000, files };
+  } catch { return { patch: record.patch || null, patchTooLarge: false, files: record.checkpointFiles || [] }; }
+}
+
+export async function diffText(workdir, baseSha, fallbackPatch = null) {
+  try { await fs.access(path.join(workdir, '.git')); }
+  catch { return fallbackPatch || '(clone perdido em reinício e sem patch salvo — diff indisponível)'; }
   // Diff contra o commit de onde a missão partiu: mostra também o que
   // já foi commitado localmente pelo time (antes voltava vazio).
   const ref = baseSha || 'HEAD';
@@ -340,7 +370,12 @@ async function executeMission(store, config, id, llmEngines = null, references =
     rules: config.rulesOverride || undefined,
     commitChanges: (message) => commitIfChanged(record.workdir, message, config),
     onPhase: (phase) => {
-      store.update(id, { phase }).catch(() => {});
+      // Checkpoint a cada fase: se o Render reiniciar, o trabalho até aqui
+      // sobrevive no Supabase e vai para revisão (antes só salvava no fim).
+      (async () => {
+        const cp = await capturePatch(store.get(id), config, secrets);
+        await store.update(id, { phase, patch: cp.patch, checkpointFiles: cp.files, heartbeatAt: new Date().toISOString() });
+      })().catch(() => {});
     },
   }).catch((err) => ({ status: 'failed', error: sanitizeSecrets(err.message, secrets) }));
 
@@ -434,14 +469,9 @@ async function executeMission(store, config, id, llmEngines = null, references =
   // Persistir o patch: o clone vive no disco temporário do Render e some
   // em reinício/deploy; sem o patch salvo, aprovar depois quebrava com
   // "spawn git ENOENT" (cwd inexistente). Com ele, publish.js reconstrói.
-  let patch = null;
-  try {
-    await commitIfChanged(record.workdir, `Missão Strata ${id}`, config).catch(() => null);
-    const raw = record.baseSha
-      ? await gitIn(record.workdir, ['diff', '--binary', `${record.baseSha}..HEAD`])
-      : '';
-    if (raw && raw.length <= 2_000_000) patch = sanitizeSecrets(raw, secrets);
-  } catch { patch = null; }
+  const cp = await capturePatch(record, config, secrets);
+  const patch = cp.patch;
+  if (cp.patchTooLarge && report.report_text) report.report_text += '\n\n> Aviso: patch acima de 8 MB não foi persistido; aprove antes de o serviço reiniciar.\n';
   await store.update(id, {
     patch,
     status: report.status,

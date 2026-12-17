@@ -78,3 +78,23 @@ test('clone perdido sem patch: erro claro, não spawn git ENOENT', async () => {
     /clone local se perdeu.*Redisparar/s,
   );
 });
+
+test('deploy falho vira publish-failed e reaproveita push no retry', async () => {
+  const { approveAndPublish } = await import('../src/publish.js');
+  const record = { id:'m1', status:'blocked', repo_url:'https://github.com/ClyroLabs/quantumx',
+    workdir:'/tmp/inexistente-strata', patch:'diff', baseSha:'abc', baseBranch:'main',
+    report:{files_changed:['a.txt']},
+    publish:{status:'publish-failed', git:{owner:'ClyroLabs',repo:'quantumx',branch:'main',sha:'deadbeef',commitUrl:'x'},
+      vercel:{status:'failed',reason:'boom'}} };
+  const store={get:()=>record, update:async(id,patch)=>Object.assign(record,patch)};
+  const config={gitUserName:'T',gitUserEmail:'t@t',publish:{vercelToken:'tok',vercelPollMs:0}};
+  let calls=0;
+  const fetchImpl=async(url,opts)=>{calls++;
+    if(String(url).includes('/v9/projects')) return {ok:true,json:async()=>({projects:[{name:'quantumx-web',link:{type:'github',org:'ClyroLabs',repo:'quantumx'}}]})};
+    return {ok:true,json:async()=>({id:'d1',url:'x.vercel.app',readyState:'READY'})};};
+  const pub=await approveAndPublish(store,config,'m1',{fetchImpl});
+  assert.equal(pub.status,'published');
+  assert.equal(pub.vercel.status,'ready');
+  assert.equal(pub.vercel.project,'quantumx-web');
+  assert.equal(pub.git.sha,'deadbeef');
+});

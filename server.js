@@ -42,6 +42,12 @@ try {
 
 const store = new MissionStore(config.dataDir, config.supabase);
 await store.load();
+// Missões na fila sobrevivem ao reinício: re-enfileira com o motor da
+// plataforma (chaves do cliente não são persistidas, por segurança).
+for (const m of store.list().filter((x) => x.status === 'queued')) {
+  console.log(`Re-enfileirando missão ${m.id} após reinício.`);
+  enqueueMission(store, config, m.id, null, [], null);
+}
 
 const MAX_BODY_BYTES = 100 * 1024;
 // POST /missions aceita arquivos de referência em base64 (até 25 MB no total).
@@ -94,7 +100,7 @@ async function readBody(req, maxBytes = MAX_BODY_BYTES) {
 
 function publicMission(record) {
   if (!record) return null;
-  const { workdir, ...rest } = record;
+  const { workdir, patch, ...rest } = record; rest.hasPatch = Boolean(patch);
   // Defesa em profundidade: conteúdo de memória enviada nunca sai pela API
   // (no registro só existem memoryEnabled/memoryUsedCount/memoryTypes).
   delete rest.projectMemory;
@@ -220,7 +226,7 @@ const server = http.createServer(async (req, res) => {
         const record = store.get(parts[1]);
         if (!record) return sendJson(res, 404, { error: 'Missão não encontrada.' });
         if (record.status === 'queued') return sendJson(res, 409, { error: 'Missão ainda não começou.' });
-        return sendText(res, 200, await diffText(record.workdir, record.baseSha));
+        return sendText(res, 200, await diffText(record.workdir, record.baseSha, record.patch));
       }
 
       if (req.method === 'POST' && parts.length === 3 && parts[2] === 'approve') {

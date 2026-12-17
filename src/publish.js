@@ -133,12 +133,38 @@ async function pushToGithub(record, config) {
   }
 }
 
+async function resolveVercelProject(git, config, fetchImpl) {
+  const preferred = vercelProjectFor(config, git.owner, git.repo);
+  const token = config.publish?.vercelToken || '';
+  const teamId = config.publish?.vercelTeamId || '';
+  const qs = teamId ? `?teamId=${encodeURIComponent(teamId)}&limit=100` : '?limit=100';
+  try {
+    const res = await fetchImpl(`https://api.vercel.com/v9/projects${qs}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return preferred;
+    const data = await res.json().catch(() => null);
+    const projects = data?.projects || [];
+    // Projeto ligado a este repo vence o chute pelo nome (causa de deploy
+    // falho silencioso: nome do repo != nome do projeto no Vercel).
+    const linked = projects.find((pr) => pr.link && pr.link.type === 'github'
+      && String(pr.link.org || '').toLowerCase() === git.owner.toLowerCase()
+      && String(pr.link.repo || '').toLowerCase() === git.repo.toLowerCase());
+    if (linked) return linked.name;
+    const byName = projects.find((pr) => pr.name === preferred);
+    return byName ? byName.name : null; // null = sem projeto: não inventar deploy
+  } catch { return preferred; }
+}
+
 async function deployVercel(git, config, fetchImpl = fetch) {
   const token = config.publish?.vercelToken || '';
   if (!token) {
     return { status: 'skipped', reason: 'VERCEL_TOKEN não configurado no Render — push feito, deploy não disparado.' };
   }
-  const project = vercelProjectFor(config, git.owner, git.repo);
+  const project = await resolveVercelProject(git, config, fetchImpl);
+  if (!project) {
+    return { status: 'skipped', reason: `Nenhum projeto Vercel ligado a ${git.owner}/${git.repo}; push feito, deploy não disparado (crie/ligue o projeto ou mapeie em VERCEL_PROJECTS).` };
+  }
   const teamId = config.publish?.vercelTeamId || '';
   const url = `https://api.vercel.com/v13/deployments${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`;
   const res = await fetchImpl(url, {
@@ -153,14 +179,33 @@ async function deployVercel(git, config, fetchImpl = fetch) {
     const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
     return { status: 'failed', project, reason: sanitize(msg, [token]) };
   }
-  return {
-    status: 'created',
-    project,
+  const out = {
+    status: 'created', project,
     deploymentId: data.id || null,
     url: data.url ? `https://${data.url}` : null,
     readyState: data.readyState || data.state || null,
     inspectorUrl: data.inspectorUrl || null,
   };
+  // Acompanha até READY/ERROR (teto curto p/ não travar o painel; estado
+  // final fica registrado e deploy falho NÃO vira "publicado").
+  const deadline = Date.now() + (config.publish?.vercelPollMs ?? 120000);
+  while (out.deploymentId && !['READY', 'ERROR', 'CANCELED'].includes(out.readyState) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5000));
+    try {
+      const chk = await fetchImpl(`https://api.vercel.com/v13/deployments/${out.deploymentId}${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`,
+        { headers: { Authorization: `Bearer ${token}` } });
+      if (!chk.ok) break;
+      const d = await chk.json().catch(() => null);
+      out.readyState = d?.readyState || d?.state || out.readyState;
+      if (d?.url) out.url = `https://${d.url}`;
+    } catch { break; }
+  }
+  if (out.readyState === 'READY') out.status = 'ready';
+  else if (['ERROR', 'CANCELED'].includes(out.readyState)) {
+    out.status = 'failed';
+    out.reason = `Deploy Vercel terminou em ${out.readyState}; veja o inspector.`;
+  }
+  return out;
 }
 
 // Aprova e publica. Idempotente: missão já publicada devolve o registro
@@ -183,10 +228,12 @@ export async function hasPublishableChanges(record) {
 export async function approveAndPublish(store, config, id, { fetchImpl, deployTarget = 'vercel' } = {}) {
   const record = store.get(id);
   if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
-  if (record.publish?.status === 'published' || record.publish?.status === 'approved-no-changes') return record.publish;
-  if (record.status !== 'completed') {
+  if (record.publish?.status === 'approved-no-changes') return record.publish;
+  if (record.publish?.status === 'published'
+    && !['failed'].includes(record.publish.vercel?.status)) return record.publish;
+  if (!['completed', 'blocked'].includes(record.status)) {
     throw Object.assign(
-      new Error(`Só missão concluída pode ser aprovada (status atual: ${record.status}).`),
+      new Error(`Só missão concluída (ou interrompida com trabalho preservado) pode ser aprovada (status atual: ${record.status}).`),
       { status: 409 },
     );
   }
@@ -208,8 +255,17 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
     await store.update(id, { publish, review: { decision: 'approved', at: publish.approvedAt } });
     return publish;
   }
-  await ensureWorkdir(record, config);
-  const git = await pushToGithub(record, config);
+  // Retomável: se o push já foi feito e só o deploy falhou, reaproveita o
+  // commit registrado em vez de empurrar de novo.
+  let git = record.publish?.git || null;
+  if (!git) {
+    await ensureWorkdir(record, config);
+    git = await pushToGithub(record, config);
+    await store.update(id, {
+      publish: { status: 'pushed', approvedAt: new Date().toISOString(), deployTarget: target, git, vercel: null },
+      review: { decision: 'approved', at: new Date().toISOString() },
+    });
+  }
   const vercel = target === 'vercel'
     ? await deployVercel(git, config, fetchImpl).catch((err) => ({
         status: 'failed',
@@ -219,7 +275,7 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
         ? 'Destino de deploy: Lovable (publicado pelo painel com a chave do Lovable).'
         : 'Destino de deploy: só GitHub, sem deploy.' };
   const publish = {
-    status: 'published',
+    status: vercel.status === 'failed' ? 'publish-failed' : 'published',
     approvedAt: new Date().toISOString(),
     deployTarget: target,
     git,
