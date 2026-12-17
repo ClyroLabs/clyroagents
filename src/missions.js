@@ -431,7 +431,19 @@ async function executeMission(store, config, id, llmEngines = null, references =
     report.report_text += `\n## Arquivos de referência\n\n${refsMeta.map((r) => `- ${r.name}`).join('\n')}\n`;
   }
   if (report.report_text) report.report_text = sanitizeSecrets(report.report_text, secrets);
+  // Persistir o patch: o clone vive no disco temporário do Render e some
+  // em reinício/deploy; sem o patch salvo, aprovar depois quebrava com
+  // "spawn git ENOENT" (cwd inexistente). Com ele, publish.js reconstrói.
+  let patch = null;
+  try {
+    await commitIfChanged(record.workdir, `Missão Strata ${id}`, config).catch(() => null);
+    const raw = record.baseSha
+      ? await gitIn(record.workdir, ['diff', '--binary', `${record.baseSha}..HEAD`])
+      : '';
+    if (raw && raw.length <= 2_000_000) patch = sanitizeSecrets(raw, secrets);
+  } catch { patch = null; }
   await store.update(id, {
+    patch,
     status: report.status,
     phase: 'report',
     finishedAt: new Date().toISOString(),

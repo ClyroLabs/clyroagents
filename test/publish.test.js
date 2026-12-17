@@ -70,3 +70,11 @@ test('desaprovar registra motivo; publicada não desaprova', async () => {
   assert.equal(records.a.review.reason, 'faltou o teste');
   await assert.rejects(() => rejectMission(store, 'b'), /já foi aprovada e publicada/);
 });
+
+test('clone perdido sem patch: erro claro, não spawn git ENOENT', async () => {
+  const { ensureWorkdir } = await import('../src/publish.js');
+  await assert.rejects(
+    () => ensureWorkdir({ id: 'x', workdir: '/tmp/nao-existe-strata-x', patch: null, repo_url: 'https://github.com/ClyroLabs/quantumx' }, {}),
+    /clone local se perdeu.*Redisparar/s,
+  );
+});

@@ -6,19 +6,60 @@
 // Tokens vêm de variáveis de ambiente e nunca aparecem em logs/respostas.
 
 import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
-function runGit(workdir, args, env = {}) {
+function runGit(workdir, args, env = {}, input = null) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, {
-      cwd: workdir,
+    const child = execFile('git', args, {
+      cwd: workdir || undefined,
       timeout: 300000,
       maxBuffer: 10 * 1024 * 1024,
       env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0' },
     }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`${stderr || err.message}`.trim()));
-      else resolve(stdout || '');
+      if (err) {
+        // cwd inexistente (clone perdido em reinício/deploy do Render)
+        // aparece como "spawn git ENOENT" — traduzir para o usuário.
+        if (err.code === 'ENOENT') {
+          reject(new Error('Clone local da missão não encontrado (o serviço reiniciou e o disco temporário foi limpo).'));
+        } else reject(new Error(`${stderr || err.message}`.trim()));
+      } else resolve(stdout || '');
     });
+    if (input != null) { child.stdin.end(input); }
   });
+}
+
+async function workdirAlive(workdir) {
+  if (!workdir) return false;
+  try { await fs.access(path.join(workdir, '.git')); return true; } catch { return false; }
+}
+
+// Se o clone sumiu (reinício/deploy), reconstrói: clona de novo, volta ao
+// commit base e reaplica o patch persistido ao fim da missão. Sem patch
+// salvo (missões antigas), erro claro em vez de "spawn git ENOENT".
+export async function ensureWorkdir(record, config) {
+  if (await workdirAlive(record.workdir)) return record.workdir;
+  if (!record.patch) {
+    throw new Error('Não dá para publicar esta missão: o clone local se perdeu num reinício do serviço e ela foi concluída antes de o patch passar a ser salvo. Redisparar a missão é o caminho — nada foi publicado.');
+  }
+  const token = config.publish?.gitPushToken || '';
+  const gh = parseGithubRepo(record.repo_url);
+  const cloneUrl = gh && token
+    ? `https://x-access-token:${token}@github.com/${gh.owner}/${gh.repo}.git`
+    : record.repo_url;
+  await fs.rm(record.workdir, { recursive: true, force: true }).catch(() => {});
+  await fs.mkdir(path.dirname(record.workdir), { recursive: true });
+  const branch = record.baseBranch || record.branch || 'main';
+  await runGit(null, ['clone', '--branch', branch, cloneUrl, record.workdir]);
+  if (record.baseSha) await runGit(record.workdir, ['checkout', '--detach', record.baseSha]).catch(() => {});
+  const env = {
+    GIT_AUTHOR_NAME: config.gitUserName, GIT_AUTHOR_EMAIL: config.gitUserEmail,
+    GIT_COMMITTER_NAME: config.gitUserName, GIT_COMMITTER_EMAIL: config.gitUserEmail,
+  };
+  await runGit(record.workdir, ['apply', '--whitespace=nowarn', '-'], env, record.patch);
+  await runGit(record.workdir, ['add', '-A'], env);
+  await runGit(record.workdir, ['commit', '-m', `Missão aprovada no Strata (${record.id})`], env);
+  return record.workdir;
 }
 
 export function parseGithubRepo(repoUrl) {
@@ -128,6 +169,7 @@ async function deployVercel(git, config, fetchImpl = fetch) {
 // (modos de planejamento/revisão, ou missão que não mudou nada), aprovar
 // apenas registra a decisão — nada de push vazio nem deploy.
 export async function hasPublishableChanges(record) {
+  if (!(await workdirAlive(record.workdir))) return Boolean(record.patch) || (record.report?.files_changed?.length > 0);
   try {
     const head = (await runGit(record.workdir, ['rev-parse', 'HEAD'])).trim();
     if (record.baseSha && head !== record.baseSha) return true;
@@ -166,6 +208,7 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
     await store.update(id, { publish, review: { decision: 'approved', at: publish.approvedAt } });
     return publish;
   }
+  await ensureWorkdir(record, config);
   const git = await pushToGithub(record, config);
   const vercel = target === 'vercel'
     ? await deployVercel(git, config, fetchImpl).catch((err) => ({
