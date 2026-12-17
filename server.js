@@ -59,7 +59,7 @@ const MAX_MISSION_BODY_BYTES = 40 * 1024 * 1024;
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
 };
 
 function sendJson(res, status, body) {
@@ -138,7 +138,12 @@ const server = http.createServer(async (req, res) => {
       if (!authorized(req)) return sendJson(res, 401, { error: 'Não autorizado. Envie Authorization: Bearer <TEAM_API_KEY>.' });
 
       if (req.method === 'GET' && parts.length === 1) {
-        return sendJson(res, 200, { missions: store.list() });
+        return sendJson(res, 200, { missions: store.list(url.searchParams.get('archived') === '1') });
+      }
+
+      if (req.method === 'POST' && parts.length === 2 && parts[1] === 'archive-finished') {
+        const ids = await store.archiveFinished();
+        return sendJson(res, 200, { archived: ids.length, ids });
       }
 
       if (req.method === 'POST' && parts.length === 1) {
@@ -244,6 +249,16 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'POST' && parts.length === 3 && parts[2] === 'cancel') {
         try { const m = await store.cancel(parts[1]); return sendJson(res, 200, { id: m.id, status: m.status }); }
+        catch (err) { return sendJson(res, err.status || 500, { error: err.message }); }
+      }
+
+      if (req.method === 'POST' && parts.length === 3 && parts[2] === 'archive') {
+        try { const m = await store.archive(parts[1]); return sendJson(res, 200, { id: m.id, archivedAt: m.archivedAt }); }
+        catch (err) { return sendJson(res, err.status || 500, { error: err.message }); }
+      }
+
+      if (req.method === 'DELETE' && parts.length === 2) {
+        try { const id = await store.remove(parts[1]); return sendJson(res, 200, { id, deleted: true }); }
         catch (err) { return sendJson(res, err.status || 500, { error: err.message }); }
       }
 

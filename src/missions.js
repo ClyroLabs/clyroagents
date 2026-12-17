@@ -187,8 +187,8 @@ export class MissionStore {
     return this.missions.get(id) || null;
   }
 
-  list() {
-    const all = [...this.missions.values()];
+  list(includeArchived = false) {
+    const all = [...this.missions.values()].filter((m) => includeArchived || !m.archivedAt);
     return all.map((m) => ({
       id: m.id,
       mission: m.mission,
@@ -216,6 +216,7 @@ export class MissionStore {
       llm: m.llm ? { provider: m.llm.provider || null, model: m.llm.model || null, chain: m.llm.chain || undefined } : null,
       llm_engines: (m.report && m.report.llm_engines) || null,
       error: m.error || null,
+      archivedAt: m.archivedAt || null,
       anomalies: detectAnomalies(m, all),
     }));
   }
@@ -225,6 +226,51 @@ export class MissionStore {
     if (!record) { const e=new Error('Missão não encontrada.'); e.status=404; throw e; }
     if (record.status !== 'queued') { const e=new Error('Só é possível cancelar missão na fila.'); e.status=409; throw e; }
     return this.update(id, { status:'cancelled', phase:'cancelada', finishedAt:new Date().toISOString(), error:'Missão cancelada pelo usuário antes de iniciar.' });
+  }
+
+  // Arquivar/apagar só missão encerrada (falhada, concluída, bloqueada ou
+  // cancelada): queued/running nunca some da lista no meio do trabalho.
+  static TERMINAL = ['failed', 'completed', 'blocked', 'cancelled'];
+
+  _terminalOrThrow(id) {
+    const record = this.missions.get(id);
+    if (!record) { const e = new Error('Missão não encontrada.'); e.status = 404; throw e; }
+    if (!MissionStore.TERMINAL.includes(record.status)) {
+      const e = new Error('Só é possível arquivar/apagar missão encerrada (falhada ou realizada).');
+      e.status = 409; throw e;
+    }
+    return record;
+  }
+
+  async archive(id) {
+    this._terminalOrThrow(id);
+    return this.update(id, { archivedAt: new Date().toISOString() });
+  }
+
+  async archiveFinished() {
+    const ids = [...this.missions.values()]
+      .filter((m) => !m.archivedAt && MissionStore.TERMINAL.includes(m.status))
+      .map((m) => m.id);
+    for (const id of ids) await this.archive(id);
+    return ids;
+  }
+
+  async remove(id) {
+    this._terminalOrThrow(id);
+    this.missions.delete(id);
+    await this.save();
+    if (this.supabase) {
+      try {
+        const res = await this.fetchImpl(
+          `${this.supabase.url}/rest/v1/panel_missions?id=eq.${encodeURIComponent(id)}`,
+          { method: 'DELETE', headers: this.supabaseHeaders() },
+        );
+        if (!res.ok) console.error(`Supabase panel_missions: HTTP ${res.status} ao apagar ${id}.`);
+      } catch (err) {
+        console.error(`Supabase panel_missions inacessível ao apagar ${id}: ${err.message}`);
+      }
+    }
+    return id;
   }
 
   async update(id, patch) {
