@@ -3,7 +3,10 @@ services:
     name: time-agentico-clyro
     runtime: node
     plan: free
-    buildCommand: npm install
+    # .venv-py: ambiente Python dos agentes (numpy/scikit-learn/autograd).
+    # O Python do sistema é gerenciado (pip bloqueado) e não tem numpy, o que
+    # bloqueou a missão de benchmark QuantumX 315bddd4 em 18/12/2026.
+    buildCommand: npm install && python3 -m venv .venv-py && .venv-py/bin/pip install --upgrade pip && .venv-py/bin/pip install numpy scikit-learn autograd
     startCommand: node server.js
     healthCheckPath: /health
     envVars:

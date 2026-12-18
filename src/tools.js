@@ -8,6 +8,7 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { isBlockedCommand, isBlockedPath, normalizeRepoPath, resolveWorkPath } from './guardrails.js';
 
@@ -15,12 +16,25 @@ const MAX_READ_BYTES = 200 * 1024; // 200 KB por leitura
 const MAX_OUTPUT_CHARS = 20000;
 const EXEC_TIMEOUT_MS = 120000;
 
-const SAFE_ENV = {
-  PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-  HOME: process.env.HOME || '/tmp',
-  LANG: 'C.UTF-8',
-  TERM: 'dumb',
-};
+// Ambiente Python do serviço (.venv-py, criado no build — ver render.yaml):
+// o Python do sistema no Render é gerenciado (pip bloqueado, sem numpy), o
+// que bloqueou a missão de benchmark QuantumX 315bddd4. Com o venv na frente
+// do PATH, `python3`/`pip` dos agentes usam numpy/scikit-learn/autograd.
+const SERVICE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PYTHON_VENV = path.join(SERVICE_ROOT, '.venv-py');
+
+export function buildSafeEnv(basePath = process.env.PATH) {
+  const fallback = '/usr/local/bin:/usr/bin:/bin';
+  return {
+    PATH: `${path.join(PYTHON_VENV, 'bin')}:${basePath || fallback}`,
+    VIRTUAL_ENV: PYTHON_VENV,
+    HOME: process.env.HOME || '/tmp',
+    LANG: 'C.UTF-8',
+    TERM: 'dumb',
+  };
+}
+
+const SAFE_ENV = buildSafeEnv();
 
 function ok(output) {
   return { ok: true, output: String(output ?? '') };
