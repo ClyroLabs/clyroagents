@@ -1,0 +1,522 @@
+// Estado do Strata AI além das missões: tipos de agente, permissões por
+// usuário, chaves de API de integração, auditoria e logs de API.
+//
+// Persistência: arquivo local (dataDir/strata-state.json) + espelho no
+// Supabase do painel (mesma service_role que já persiste panel_missions).
+// O espelho usa uma linha reservada de panel_missions com id
+// "__strata_state__" e organization_id NULL: a policy de leitura do
+// cliente exige organization_id da própria org, então nenhum usuário do
+// painel lê hashes de chave/auditoria direto pelo REST — só o servidor
+// (service_role) acessa. Sem tabelas novas, sem DDL manual; a migração
+// para tabelas próprias está documentada como próximo passo.
+//
+// Falhar fechado: se o Supabase está configurado e a gravação falha,
+// save() lança e a operação sensível (criar/revogar chave, mudar
+// permissão) é negada em vez de fingir que persistiu.
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isPrivateHost } from './config.js';
+
+export const STATE_ROW_ID = '__strata_state__';
+
+export const AGENT_TOOLS = ['list_files', 'read_file', 'write_file', 'edit_file', 'exec', 'git'];
+export const AGENT_PERMISSIONS = [
+  'repo:read', 'repo:write', 'supabase:read', 'supabase:write', 'deploy', 'messages:send',
+];
+export const USER_PERMISSIONS = [
+  'missions:create', 'missions:read', 'missions:approve', 'missions:reject',
+  'agents:manage', 'permissions:manage', 'api_keys:manage',
+  'repo:read', 'repo:write', 'supabase:read', 'supabase:write', 'deploy', 'messages:send',
+];
+// Operador sem matriz customizada: usa o painel, mas NÃO aprova/publica
+// (publicação é o sim do Master/Bruno), não gerencia agentes/chaves.
+export const OPERATOR_DEFAULT_PERMISSIONS = [
+  'missions:create', 'missions:read', 'missions:reject', 'repo:read',
+];
+export const API_SCOPES = ['missions:create', 'missions:read', 'agents:read', 'missions:approve'];
+
+const READ_TOOLS = ['list_files', 'read_file', 'git'];
+const WRITE_TOOLS = ['write_file', 'edit_file', 'exec', 'git'];
+
+// Tipos padrão do time (seed por workspace). São editáveis e podem ser
+// desativados (missão que precisa de um papel desativado é bloqueada com
+// motivo claro), mas não removidos — os modos de execução dependem deles.
+export function seedAgentTypes(now = new Date().toISOString()) {
+  const base = (id, name, role, instructions, tools, permissions) => ({
+    id, name, role, instructions, provider: '', model: '',
+    tools, permissions, active: true, builtin: true,
+    createdAt: now, updatedAt: now, createdBy: 'sistema',
+  });
+  const allTools = [...AGENT_TOOLS];
+  const readTools = ['list_files', 'read_file', 'git'];
+  return [
+    base('arquiteto', 'Arquiteto', 'arquitetura e planejamento',
+      'Planeje antes de implementar: leia o repositório, divida em trilhas concretas com critério de pronto e não altere código fora do plano.',
+      readTools, ['repo:read']),
+    base('dados', 'Engenheiro de Dados', 'backend e dados',
+      'APIs, banco de dados, integrações e regras de negócio. Valide entrada no servidor e nunca exponha segredo.',
+      allTools, ['repo:read', 'repo:write', 'supabase:read', 'supabase:write']),
+    base('plataforma', 'Engenheiro de Plataforma', 'infraestrutura e deploy',
+      'Infraestrutura, CI, variáveis de ambiente e deploy — deploy só após revisão e aprovação humana.',
+      allTools, ['repo:read', 'repo:write']),
+    base('frontend', 'Engenheiro Frontend', 'interface e experiência',
+      'Interface, layout, componentes e experiência do usuário. Confira mobile e desktop antes de concluir.',
+      allTools, ['repo:read', 'repo:write']),
+    base('revisor-qa', 'Revisor/QA', 'revisão e qualidade',
+      'Verifique escopo, arquivos, segredos, testes e regras do time. Você tem poder de veto: nada passa sem a sua aprovação.',
+      readTools, ['repo:read']),
+    base('generalista', 'Engenheiro generalista', 'correção rápida',
+      'Correção rápida e delimitada: a menor mudança segura possível, sem refatorações oportunistas.',
+      allTools, ['repo:read', 'repo:write']),
+    base('documentacao', 'Engenheiro de documentação', 'documentação',
+      'Escreva/atualize apenas documentação, sem alterar comportamento de código.',
+      allTools, ['repo:read', 'repo:write']),
+  ];
+}
+
+function emptyOrg(now) {
+  return {
+    agentTypes: seedAgentTypes(now),
+    userPermissions: {},
+    apiKeys: [],
+    audit: [],
+    apiLogs: [],
+  };
+}
+
+export function sha256Hex(text) {
+  return createHash('sha256').update(String(text)).digest('hex');
+}
+
+// Assinatura de webhook: HMAC-SHA256 com a chave derivada
+// sha256(chave de API) — quem recebe conhece a própria chave e pode
+// verificar sem nenhum segredo extra guardado no servidor.
+export function signWebhook(apiKeyHash, bodyText) {
+  return createHmac('sha256', apiKeyHash).update(bodyText).digest('hex');
+}
+
+export function verifyWebhookSignature(apiKey, bodyText, signature) {
+  const expected = signWebhook(sha256Hex(apiKey), bodyText);
+  const given = String(signature || '').replace(/^sha256=/, '');
+  if (given.length !== expected.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  } catch {
+    return false;
+  }
+}
+
+// Ferramentas efetivas de um tipo: interseção do que o tipo declara com
+// o que as permissões permitem. Sem repo:write, write/edit/exec somem
+// de verdade no servidor (o agente nem vê a ação como válida).
+export function effectiveTools(type) {
+  if (!type) return [...AGENT_TOOLS];
+  const declared = Array.isArray(type.tools) ? type.tools : AGENT_TOOLS;
+  const perms = new Set(type.permissions || []);
+  const allowed = new Set();
+  if (perms.has('repo:read')) READ_TOOLS.forEach((t) => allowed.add(t));
+  if (perms.has('repo:write')) WRITE_TOOLS.forEach((t) => allowed.add(t));
+  return AGENT_TOOLS.filter((t) => declared.includes(t) && allowed.has(t));
+}
+
+export function validateAgentTypeInput(input, { partial = false } = {}) {
+  const out = {};
+  const str = (key, max, required) => {
+    if (input[key] === undefined) {
+      if (required && !partial) throw new Error(`Campo obrigatório: ${key}.`);
+      return;
+    }
+    const v = typeof input[key] === 'string' ? input[key].trim() : '';
+    if (required && !v) throw new Error(`Campo obrigatório: ${key}.`);
+    if (v.length > max) throw new Error(`Campo ${key} longo demais (máx. ${max}).`);
+    out[key] = v;
+  };
+  str('name', 80, true);
+  str('role', 120, false);
+  str('instructions', 8000, false);
+  str('provider', 40, false);
+  str('model', 200, false);
+  if (out.provider && !['', 'groq', 'gemini', 'openrouter', 'openai', 'anthropic', 'xai', 'custom', 'plataforma'].includes(out.provider.toLowerCase())) {
+    throw new Error('Campo provider inválido: use groq, gemini, openrouter, openai, anthropic, xai, custom ou vazio (plataforma).');
+  }
+  if (out.provider) out.provider = out.provider.toLowerCase();
+  const list = (key, allowed) => {
+    if (input[key] === undefined) return;
+    if (!Array.isArray(input[key])) throw new Error(`Campo ${key} deve ser uma lista.`);
+    const values = [...new Set(input[key].map((v) => String(v).trim()).filter(Boolean))];
+    const invalid = values.filter((v) => !allowed.includes(v));
+    if (invalid.length) throw new Error(`Campo ${key} com valor inválido: ${invalid.join(', ')}.`);
+    out[key] = values;
+  };
+  list('tools', AGENT_TOOLS);
+  list('permissions', AGENT_PERMISSIONS);
+  if (input.active !== undefined) out.active = input.active === true;
+  return out;
+}
+
+export function validatePermissionsInput(input) {
+  if (!Array.isArray(input)) throw new Error('Campo permissions deve ser uma lista.');
+  const values = [...new Set(input.map((v) => String(v).trim()).filter(Boolean))];
+  const invalid = values.filter((v) => !USER_PERMISSIONS.includes(v));
+  if (invalid.length) throw new Error(`Permissão inválida: ${invalid.join(', ')}.`);
+  return values;
+}
+
+export function validateScopesInput(input) {
+  if (input === undefined) return ['missions:create', 'missions:read', 'agents:read'];
+  if (!Array.isArray(input) || !input.length) throw new Error('Campo scopes deve ser uma lista não vazia.');
+  const values = [...new Set(input.map((v) => String(v).trim()).filter(Boolean))];
+  const invalid = values.filter((v) => !API_SCOPES.includes(v));
+  if (invalid.length) throw new Error(`Escopo inválido: ${invalid.join(', ')}. Use: ${API_SCOPES.join(', ')}.`);
+  return values;
+}
+
+// Estado ao vivo de cada agente, derivado das missões (não é telemetria
+// inventada): rodando = missão em execução cuja fase é do papel;
+// aguardando revisão = missão concluída/bloqueada sem decisão em que o
+// papel atuou; falhou = última missão do papel falhou; senão ocioso.
+const PHASE_ROLES = {
+  inspect: ['arquiteto'],
+  implement: ['dados', 'plataforma', 'frontend', 'generalista', 'documentacao'],
+  repair: ['dados', 'plataforma', 'frontend', 'generalista', 'documentacao'],
+  verify: ['revisor-qa'],
+};
+const MODE_ROLES = {
+  full: ['arquiteto', 'dados', 'plataforma', 'frontend', 'revisor-qa'],
+  planning: ['arquiteto'],
+  frontend: ['arquiteto', 'frontend', 'revisor-qa'],
+  backend: ['arquiteto', 'dados', 'revisor-qa'],
+  review: ['revisor-qa'],
+  'quick-fix': ['generalista', 'revisor-qa'],
+  docs: ['documentacao', 'revisor-qa'],
+};
+
+export function missionRoles(mission) {
+  if (mission.agentTypeId) return [mission.agentTypeId];
+  return MODE_ROLES[mission.teamMode || 'full'] || MODE_ROLES.full;
+}
+
+export function deriveAgentStatus(types, missions) {
+  const sorted = [...missions].sort((a, b) =>
+    String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+  return types.map((type) => {
+    const mine = sorted.filter((m) => missionRoles(m).includes(type.id));
+    const running = mine.find((m) => m.status === 'running'
+      && (m.agentTypeId === type.id || (PHASE_ROLES[m.phase] || []).includes(type.id)));
+    const awaiting = mine.find((m) => ['completed', 'blocked'].includes(m.status)
+      && !m.review && !(m.publish && m.publish.status && m.publish.status !== 'publish-failed'));
+    const last = mine[0] || null;
+    let state = 'idle';
+    if (!type.active) state = 'disabled';
+    else if (running) state = 'running';
+    else if (awaiting) state = 'awaiting_review';
+    else if (last && last.status === 'failed') state = 'failed';
+    const brief = (m) => (m ? {
+      id: m.id, mission: m.mission, status: m.status, phase: m.phase || null,
+      repo_url: m.repo_url, createdAt: m.createdAt, startedAt: m.startedAt || null,
+      finishedAt: m.finishedAt || null, updatedAt: m.updatedAt || null,
+    } : null);
+    return {
+      ...type,
+      effectiveTools: effectiveTools(type),
+      state,
+      currentMission: brief(running || awaiting || null),
+      lastMission: brief(last),
+      lastActivityAt: last ? (last.finishedAt || last.updatedAt || last.createdAt || null) : null,
+      missionsTotal: mine.length,
+      missionsFailed: mine.filter((m) => m.status === 'failed').length,
+      missionsCompleted: mine.filter((m) => m.status === 'completed').length,
+    };
+  });
+}
+
+export class StrataState {
+  constructor(dataDir, supabase = null, fetchImpl = fetch) {
+    this.dataDir = dataDir;
+    this.file = path.join(dataDir, 'strata-state.json');
+    this.supabase = supabase && supabase.url && supabase.serviceKey ? supabase : null;
+    this.fetchImpl = fetchImpl;
+    this.data = { version: 1, orgs: {} };
+    this.loaded = false;
+    this._saveQueue = Promise.resolve();
+    this._logSaveTimer = null;
+  }
+
+  headers(extra = {}) {
+    return {
+      apikey: this.supabase.serviceKey,
+      Authorization: `Bearer ${this.supabase.serviceKey}`,
+      'Content-Type': 'application/json',
+      ...extra,
+    };
+  }
+
+  async load() {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    let fromSupabase = false;
+    if (this.supabase) {
+      try {
+        const res = await this.fetchImpl(
+          `${this.supabase.url}/rest/v1/panel_missions?id=eq.${STATE_ROW_ID}&select=record`,
+          { headers: this.headers() },
+        );
+        if (res.ok) {
+          const rows = await res.json();
+          if (rows[0]?.record?.orgs) {
+            this.data = rows[0].record;
+            fromSupabase = true;
+          }
+        } else {
+          console.error(`Strata state: Supabase HTTP ${res.status} ao restaurar.`);
+        }
+      } catch (err) {
+        console.error(`Strata state: Supabase inacessível ao restaurar: ${err.message}`);
+      }
+    }
+    if (!fromSupabase) {
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
+        if (parsed && parsed.orgs) this.data = parsed;
+      } catch { /* primeira vez: começa vazio, seed por org na leitura */ }
+    }
+    this.loaded = true;
+    console.log(`Strata state carregado (${fromSupabase ? 'Supabase' : 'disco local'}): ${Object.keys(this.data.orgs).length} workspace(s).`);
+    return this;
+  }
+
+  org(orgId) {
+    const id = String(orgId || 'legacy');
+    if (!this.data.orgs[id]) this.data.orgs[id] = emptyOrg(new Date().toISOString());
+    const org = this.data.orgs[id];
+    // Compatibilidade: orgs antigas sem algum campo ganham o padrão.
+    if (!Array.isArray(org.agentTypes) || !org.agentTypes.length) org.agentTypes = seedAgentTypes();
+    org.userPermissions = org.userPermissions || {};
+    org.apiKeys = org.apiKeys || [];
+    org.audit = org.audit || [];
+    org.apiLogs = org.apiLogs || [];
+    return org;
+  }
+
+  async save() {
+    const run = async () => {
+      const tmp = `${this.file}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      await fs.rename(tmp, this.file);
+      if (!this.supabase) return;
+      let lastError = null;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
+            method: 'POST',
+            headers: this.headers({ Prefer: 'resolution=merge-duplicates' }),
+            body: JSON.stringify([{
+              id: STATE_ROW_ID, record: this.data,
+              organization_id: null, updated_at: new Date().toISOString(),
+            }]),
+          });
+          if (res.ok) return;
+          lastError = new Error(`Supabase HTTP ${res.status}`);
+        } catch (err) {
+          lastError = err;
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+      // Falhar fechado: quem chamou decide negar a operação.
+      throw new Error(`Não foi possível persistir o estado no Supabase (${lastError?.message || 'erro desconhecido'}). Operação negada para não fingir que salvou.`);
+    };
+    this._saveQueue = this._saveQueue.then(run, run);
+    return this._saveQueue;
+  }
+
+  // Logs de API: gravação agrupada e melhor esforço (log não derruba a
+  // chamada), mas a entrada entra no estado e persiste no próximo save.
+  saveSoon() {
+    if (this._logSaveTimer) return;
+    this._logSaveTimer = setTimeout(() => {
+      this._logSaveTimer = null;
+      this.save().catch((err) => console.error(`Strata state: falha ao salvar logs: ${err.message}`));
+    }, 5000);
+    this._logSaveTimer.unref?.();
+  }
+
+  audit(orgId, actor, action, target, detail = '') {
+    const org = this.org(orgId);
+    org.audit.unshift({
+      id: randomUUID(), at: new Date().toISOString(),
+      actor: actor ? {
+        type: actor.type, userId: actor.userId || null,
+        email: actor.email || null, role: actor.role || null,
+        apiKeyId: actor.apiKeyId || null,
+      } : null,
+      action, target: target || null, detail: String(detail || '').slice(0, 500),
+    });
+    org.audit = org.audit.slice(0, 500);
+  }
+
+  logApi(orgId, entry) {
+    const org = this.org(orgId);
+    org.apiLogs.unshift({ id: randomUUID(), at: new Date().toISOString(), ...entry });
+    org.apiLogs = org.apiLogs.slice(0, 200);
+    this.saveSoon();
+  }
+
+  // ----- tipos de agente -----
+  listAgentTypes(orgId) {
+    return this.org(orgId).agentTypes;
+  }
+
+  getAgentType(orgId, id) {
+    return this.org(orgId).agentTypes.find((t) => t.id === id) || null;
+  }
+
+  async createAgentType(orgId, input, actor) {
+    const data = validateAgentTypeInput(input);
+    const org = this.org(orgId);
+    const now = new Date().toISOString();
+    const type = {
+      id: randomUUID(), name: data.name, role: data.role || '',
+      instructions: data.instructions || '', provider: data.provider || '',
+      model: data.model || '',
+      tools: data.tools || [...AGENT_TOOLS],
+      permissions: data.permissions || ['repo:read'],
+      active: data.active !== false, builtin: false,
+      createdAt: now, updatedAt: now,
+      createdBy: actor?.email || actor?.type || null,
+    };
+    org.agentTypes.push(type);
+    this.audit(orgId, actor, 'agent_type.create', type.id, type.name);
+    await this.save();
+    return type;
+  }
+
+  async updateAgentType(orgId, id, input, actor) {
+    const type = this.getAgentType(orgId, id);
+    if (!type) { const e = new Error('Tipo de agente não encontrado.'); e.status = 404; throw e; }
+    const data = validateAgentTypeInput(input, { partial: true });
+    Object.assign(type, data, { updatedAt: new Date().toISOString() });
+    this.audit(orgId, actor, 'agent_type.update', type.id,
+      `${type.name} (ativo=${type.active}, permissões=${type.permissions.join(',')})`);
+    await this.save();
+    return type;
+  }
+
+  async removeAgentType(orgId, id, actor) {
+    const org = this.org(orgId);
+    const type = this.getAgentType(orgId, id);
+    if (!type) { const e = new Error('Tipo de agente não encontrado.'); e.status = 404; throw e; }
+    if (type.builtin) {
+      const e = new Error('Agente padrão do time não pode ser removido; desative-o se não quiser que ele atue.');
+      e.status = 409; throw e;
+    }
+    org.agentTypes = org.agentTypes.filter((t) => t.id !== id);
+    this.audit(orgId, actor, 'agent_type.delete', id, type.name);
+    await this.save();
+    return type;
+  }
+
+  // ----- permissões por usuário -----
+  permissionsFor(orgId, userId, role) {
+    if (role === 'master') return [...USER_PERMISSIONS];
+    const custom = this.org(orgId).userPermissions[userId];
+    return Array.isArray(custom) ? [...custom] : [...OPERATOR_DEFAULT_PERMISSIONS];
+  }
+
+  async setUserPermissions(orgId, userId, permissions, actor) {
+    const values = validatePermissionsInput(permissions);
+    this.org(orgId).userPermissions[userId] = values;
+    this.audit(orgId, actor, 'user_permissions.update', userId, values.join(',') || '(nenhuma)');
+    await this.save();
+    return values;
+  }
+
+  // ----- chaves de API de integração -----
+  async createApiKey(orgId, { name, scopes, webhookUrl = '', rateLimitPerMin = 60 }, actor) {
+    const cleanName = String(name || '').trim();
+    if (!cleanName || cleanName.length > 80) throw new Error('Campo obrigatório: name (até 80 caracteres).');
+    const cleanScopes = validateScopesInput(scopes);
+    const limit = Math.min(600, Math.max(1, Math.floor(Number(rateLimitPerMin) || 60)));
+    // Chave mostrada UMA vez; no estado fica só o hash SHA-256.
+    const secret = `strata_live_${randomBytes(32).toString('base64url')}`;
+    const record = {
+      id: randomUUID(), name: cleanName, prefix: secret.slice(0, 20),
+      hash: sha256Hex(secret), scopes: cleanScopes,
+      webhookUrl: webhookUrl || '', rateLimitPerMin: limit,
+      createdAt: new Date().toISOString(),
+      createdBy: actor?.email || actor?.type || null,
+      lastUsedAt: null, revokedAt: null,
+    };
+    this.org(orgId).apiKeys.push(record);
+    this.audit(orgId, actor, 'api_key.create', record.id, `${cleanName} (${cleanScopes.join(',')})`);
+    await this.save();
+    return { record, secret };
+  }
+
+  async revokeApiKey(orgId, id, actor) {
+    const record = this.org(orgId).apiKeys.find((k) => k.id === id);
+    if (!record) { const e = new Error('Chave de API não encontrada.'); e.status = 404; throw e; }
+    if (!record.revokedAt) {
+      record.revokedAt = new Date().toISOString();
+      this.audit(orgId, actor, 'api_key.revoke', record.id, record.name);
+      await this.save();
+    }
+    return record;
+  }
+
+  // Resolve uma chave apresentada. Retorna { orgId, record } ou null.
+  // Comparação em tempo constante sobre o hash.
+  findApiKey(secret) {
+    if (!secret || !secret.startsWith('strata_')) return null;
+    const hash = sha256Hex(secret);
+    for (const [orgId, org] of Object.entries(this.data.orgs)) {
+      for (const record of org.apiKeys || []) {
+        if (record.revokedAt) continue;
+        const a = Buffer.from(hash);
+        const b = Buffer.from(record.hash || '');
+        if (a.length === b.length && timingSafeEqual(a, b)) return { orgId, record };
+      }
+    }
+    return null;
+  }
+
+  publicApiKey(record) {
+    const { hash, ...rest } = record;
+    return rest;
+  }
+}
+
+// Rate limit fail-closed por chave (janela deslizante de 60s, em
+// memória): se o estado não carregou, a API de integração nega tudo
+// em vez de liberar sem controle.
+export class RateLimiter {
+  constructor() {
+    this.buckets = new Map();
+  }
+
+  check(key, limitPerMin, now = Date.now()) {
+    const windowMs = 60000;
+    const bucket = (this.buckets.get(key) || []).filter((at) => now - at < windowMs);
+    if (bucket.length >= limitPerMin) {
+      this.buckets.set(key, bucket);
+      const retryAfterSec = Math.max(1, Math.ceil((bucket[0] + windowMs - now) / 1000));
+      return { ok: false, retryAfterSec, remaining: 0 };
+    }
+    bucket.push(now);
+    this.buckets.set(key, bucket);
+    return { ok: true, retryAfterSec: 0, remaining: limitPerMin - bucket.length };
+  }
+}
+
+
+// Webhook de conclusão: só https público, sem credenciais na URL.
+export function validateWebhookUrl(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  const value = String(raw).trim();
+  let url;
+  try { url = new URL(value); } catch { throw new Error('webhook_url inválido (URL malformada).'); }
+  if (url.protocol !== 'https:') throw new Error('webhook_url deve usar https.');
+  if (url.username || url.password) throw new Error('webhook_url não pode conter credenciais.');
+  if (isPrivateHost(url.hostname)) throw new Error('webhook_url não pode apontar para localhost ou rede privada.');
+  return value;
+}

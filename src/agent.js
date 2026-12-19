@@ -12,15 +12,25 @@ import { chat } from './llm.js';
 import { createTools } from './tools.js';
 import { emptyUsage, addUsage } from './usage.js';
 
-export const TOOL_INSTRUCTIONS = `
+const TOOL_LINES = {
+  list_files: '  {"action":"list_files","path":"."}',
+  read_file: '  {"action":"read_file","path":"caminho/relativo/do/arquivo"}',
+  write_file: '  {"action":"write_file","path":"caminho/relativo/do/arquivo","content":"conteúdo completo"}',
+  edit_file: '  {"action":"edit_file","path":"caminho/relativo/do/arquivo","old_text":"trecho exato","new_text":"novo trecho"}',
+  exec: '  {"action":"exec","command":"comando de shell dentro do repositório"}',
+  git: '  {"action":"git","args":["status"]}',
+};
+
+// Instruções só com as ferramentas permitidas ao agente: ferramenta
+// negada pela permissão do tipo nem é anunciada — e, se o modelo
+// tentar mesmo assim, o servidor nega em createTools.
+export function toolInstructions(allowedTools = null) {
+  const names = Object.keys(TOOL_LINES)
+    .filter((name) => !Array.isArray(allowedTools) || allowedTools.includes(name));
+  return `
 Você usa ferramentas respondendo APENAS com um objeto JSON por mensagem, sem texto fora do JSON.
 Formato das ações (uma por mensagem):
-  {"action":"list_files","path":"."}
-  {"action":"read_file","path":"caminho/relativo/do/arquivo"}
-  {"action":"write_file","path":"caminho/relativo/do/arquivo","content":"conteúdo completo"}
-  {"action":"edit_file","path":"caminho/relativo/do/arquivo","old_text":"trecho exato","new_text":"novo trecho"}
-  {"action":"exec","command":"comando de shell dentro do repositório"}
-  {"action":"git","args":["status"]}
+${names.map((name) => TOOL_LINES[name]).join('\n')}
   {"action":"finish","result":{...resultado final em JSON...}}
 Regras de uso:
 - NUNCA emita chamadas de ferramenta nativas (tool calls, functions.*, repo_browser.*): nenhuma ferramenta está declarada. A única forma de agir é o objeto JSON de texto acima.
@@ -30,6 +40,9 @@ Regras de uso:
 - Nunca escreva valores de segredos, chaves ou senhas em nenhum arquivo.
 - Para concluir, use SEMPRE a ação finish com o resultado em JSON no formato pedido.
 `.trim();
+}
+
+export const TOOL_INSTRUCTIONS = toolInstructions();
 
 // Extrai o primeiro objeto JSON de um texto (tolera cercas ```json e texto ao redor).
 export function parseAction(text) {
@@ -56,13 +69,13 @@ function compactTranscript(transcript, maxChars = 100000) {
   return [first, { role: 'user', content: '[histórico antigo resumido pelo sistema para economizar contexto]' }, ...keep];
 }
 
-export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000, onUsage = null, onEvent = null }) {
+export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000, onUsage = null, onEvent = null, allowedTools = null }) {
   const usage = { role, ...emptyUsage(), providers: [] };
   const events = [];
   const recordUsage = (u) => { addUsage(usage, u); const k = `${u.provider || '?'}/${u.model || '?'}`; if (!usage.providers.includes(k)) usage.providers.push(k); if (onUsage) onUsage({ role, ...u }); };
   const recordEvent = (e) => { const ev = { role, ...e }; events.push(ev); if (onEvent) onEvent(ev); };
-  const tools = createTools(workdir);
-  const systemPrompt = `${system}\n\n${TOOL_INSTRUCTIONS}`;
+  const tools = createTools(workdir, allowedTools);
+  const systemPrompt = `${system}\n\n${toolInstructions(allowedTools)}`;
   let transcript = [{ role: 'user', content: user }];
 
   for (let step = 1; step <= maxSteps; step += 1) {
@@ -91,7 +104,7 @@ export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50
       transcript.push({ role: 'assistant', content: text });
       transcript.push({
         role: 'user',
-        content: `Ação desconhecida: ${action.action}. Ações válidas: list_files, read_file, write_file, edit_file, exec, git, finish.`,
+        content: `Ação desconhecida ou não permitida para este agente: ${action.action}. Ações válidas: ${(Array.isArray(allowedTools) ? allowedTools : Object.keys(TOOL_LINES)).join(', ')}, finish.`,
       });
       continue;
     }

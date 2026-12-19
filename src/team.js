@@ -19,6 +19,22 @@ import { referencesPrompt } from './references.js';
 import { teamModeInfo, effortLevelInfo, combinedEstimatePct } from './modes.js';
 import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 import { selectProjectMemories, memoryPrompt } from './memory.js';
+import { effectiveTools } from './strata-state.js';
+
+// Papel de cada modo → tipo de agente do dashboard que o governa
+// (instruções, ferramentas, permissões e modelo). Tipo desativado
+// bloqueia a missão com motivo claro: permissão negada barra de verdade.
+const MODE_TYPE_IDS = {
+  full: ['arquiteto', 'dados', 'plataforma', 'frontend', 'revisor-qa'],
+  planning: ['arquiteto'],
+  frontend: ['arquiteto', 'frontend', 'revisor-qa'],
+  backend: ['arquiteto', 'dados', 'revisor-qa'],
+  review: ['revisor-qa'],
+  'quick-fix': ['generalista', 'revisor-qa'],
+  docs: ['documentacao', 'revisor-qa'],
+  agent: [],
+};
+const WORKER_TYPE_IDS = ['dados', 'plataforma', 'frontend'];
 
 export const DEFAULT_RULES = `REGRAS DO TIME (definidas pelo Bruno em 10/12/2026):
 - Supabase: o time pode ler, editar e gravar, e aprovar mudanças em produção, DESDE QUE não altere nem viole dados sensíveis (documentos pessoais, senhas ou dados sem autorização). Acesso a dados sensíveis só com aprovação do Bruno antes.
@@ -89,7 +105,7 @@ async function listTopLevel(workdir, limit = 200) {
   return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null, projectMemories = [], memoryEnabled = true, repoUrl = '' }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null, projectMemories = [], memoryEnabled = true, repoUrl = '', agentTypes = null, agentType = null }) {
   const mode = teamModeInfo(teamMode);
   const effort = effortLevelInfo(effortLevel);
   const refsText = referencesPrompt(references);
@@ -122,10 +138,32 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
   };
   const tracker = usageTracker || { byAgent: [], events: [] };
   const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker, memoryEnabled: memoryOn, projectMemories: selectedMemories, memoryText };
+  // Tipos de agente do dashboard (quando o servidor os fornece): sem
+  // eles, comportamento clássico idêntico ao anterior.
+  ctx.typesById = new Map((Array.isArray(agentTypes) ? agentTypes : []).map((t) => [t.id, t]));
+  ctx.singleType = agentType || null;
+  if (ctx.singleType) ctx.typesById.set(ctx.singleType.id, ctx.singleType);
+  ctx.modelNotes = [];
   const lean = mode.id !== 'full';
   ctx.topLevel = await listTopLevel(workdir, Math.max(20, Math.round((lean ? 60 : 200) * effort.repoLinesFactor)));
 
+  const requiredIds = mode.id === 'agent'
+    ? (ctx.singleType ? [ctx.singleType.id] : [])
+    : (MODE_TYPE_IDS[mode.id] || []);
+  const disabled = requiredIds
+    .map((id) => ctx.typesById.get(id))
+    .filter((t) => t && !t.active);
+  if (disabled.length) {
+    return blockedReport(ctx,
+      `Agente(s) desativado(s) no dashboard Strata AI: ${disabled.map((t) => t.name).join(', ')}. `
+      + 'Reative o tipo de agente ou escolha outro modo/agente para esta missão.');
+  }
+  if (mode.id === 'agent' && !ctx.singleType) {
+    return blockedReport(ctx, 'Modo agente único sem agent_type_id válido.');
+  }
+
   switch (mode.id) {
+    case 'agent': return runSingleAgent(ctx);
     case 'planning': return runPlanning(ctx);
     case 'review': return runReview(ctx);
     case 'frontend': return runSingleTrack(ctx, 'Engenheiro Frontend', 'frontend (interface, layout, componentes e experiência do usuário)');
@@ -144,14 +182,52 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
   }
 }
 
+// Motor com o modelo do tipo de agente, quando compatível: o tipo não
+// guarda chave de provedor (segredo não vive no estado), então o modelo
+// só troca se o provedor do tipo for o da plataforma ou o mesmo motor
+// que a missão já usa (chave do cliente/plataforma). Caso contrário o
+// motor da missão vale e o relatório registra o porquê.
+function llmForType(ctx, type) {
+  if (!type || !type.model) return ctx.llm;
+  const wanted = String(type.provider || '').toLowerCase();
+  const compatible = (engine) => !wanted || wanted === 'plataforma'
+    || wanted === String(engine.providerKey || '').toLowerCase()
+    || wanted === String(engine.provider || '').toLowerCase();
+  const llm = ctx.llm;
+  if (Array.isArray(llm.chain)) {
+    if (!llm.chain.some(compatible)) {
+      ctx.modelNotes.push(`${type.name}: modelo ${type.model} (${wanted}) não aplicado — provedor diferente do motor da missão e o tipo não guarda chave própria.`);
+      return llm;
+    }
+    return {
+      chain: llm.chain.map((e) => (compatible(e) ? { ...e, model: type.model } : e)),
+      _active: 0, _switches: [],
+      get provider() { return this.chain[this._active]?.provider; },
+      get model() { return this.chain[this._active]?.model; },
+    };
+  }
+  if (!compatible(llm)) {
+    ctx.modelNotes.push(`${type.name}: modelo ${type.model} (${wanted}) não aplicado — provedor diferente do motor da missão e o tipo não guarda chave própria.`);
+    return llm;
+  }
+  return { ...llm, model: type.model };
+}
+
 async function runTracked(ctx, args) {
   // Acumula ao vivo para não perder a medição se o agente lançar erro
   // (ex.: limite do provedor no meio da missão).
   const partial = { role: args.role, ...emptyUsage(), providers: [] };
   const partialEvents = [];
+  const type = args.agentTypeId ? ctx.typesById.get(args.agentTypeId) : null;
+  const { agentTypeId, ...agentArgs } = args;
   try {
     const run = await runAgent({
-      ...args,
+      ...agentArgs,
+      llm: type ? llmForType(ctx, type) : args.llm,
+      allowedTools: type ? effectiveTools(type) : null,
+      system: type && type.instructions
+        ? `${args.system}\n\nINSTRUÇÕES DO TIPO DE AGENTE "${type.name}" (dashboard Strata AI):\n${type.instructions}`
+        : args.system,
       onUsage: (u) => { addUsage(partial, u); const k = `${u.provider || '?'}/${u.model || '?'}`; if (!partial.providers.includes(k)) partial.providers.push(k); },
       onEvent: (e) => partialEvents.push(e),
     });
@@ -209,7 +285,7 @@ async function runFull(ctx) {
   const { mission, workdir, startedAt, phases } = ctx;
   ctx.setPhase('inspect');
   const architect = await runTracked(ctx, {
-    llm: ctx.llm, role: 'Arquiteto', workdir, onStep: ctx.onStep,
+    llm: ctx.llm, role: 'Arquiteto', agentTypeId: 'arquiteto', workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.architect, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto do time agêntico da Clyro. Sua função é planejar a missão e dividi-la em exatamente 3 trilhas de trabalho, cada uma com tarefas concretas, arquivos envolvidos e critério de pronto. Leia os arquivos do repositório para entender o projeto antes de planejar. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório:\n${ctx.topLevel}\n\nProduza a lista concreta de tarefas da missão, dividida em exatamente 3 trilhas. Para cada tarefa: id, title, track (nome da trilha), files (arquivos envolvidos) e done_when (critério de pronto). Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
@@ -226,7 +302,7 @@ async function runFull(ctx) {
 async function runSingleTrack(ctx, workerRole, focus) {
   ctx.setPhase('inspect');
   const architect = await runTracked(ctx, {
-    llm: ctx.llm, role: 'Arquiteto (enxuto)', workdir: ctx.workdir, onStep: ctx.onStep,
+    llm: ctx.llm, role: 'Arquiteto (enxuto)', agentTypeId: 'arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.architectLean, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto (enxuto) do time agêntico da Clyro. Modo econômico: planeje SOMENTE o escopo de ${focus}, em uma única trilha para um engenheiro. Leia apenas os arquivos relevantes — não explore o repositório inteiro. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\nProduza as tarefas concretas de uma única trilha de ${focus}. Para cada tarefa: id, title, track, files e done_when. Encerre com a ação finish e result no formato {"tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"notes":"..."}.`,
@@ -290,11 +366,50 @@ async function runDirect(ctx, { role, focus, verifyLabel }) {
   return buildReport(ctx, { workerResults, verification, plan: null });
 }
 
+// ---------- agent: um tipo de agente do dashboard, sozinho ----------
+// Quem atua é o tipo escolhido (instruções, ferramentas, permissões e
+// modelo dele). Sem revisão independente: o relatório declara isso, e a
+// aprovação/publicação continua sendo decisão humana no painel.
+async function runSingleAgent(ctx) {
+  const type = ctx.singleType;
+  ctx.setPhase('implement');
+  const canWrite = (type.permissions || []).includes('repo:write');
+  const run = await runTracked(ctx, {
+    llm: ctx.llm, role: type.name, agentTypeId: type.id,
+    workdir: ctx.workdir, onStep: ctx.onStep,
+    ...budgetFor(BUDGETS.workerLean, ctx.maxSteps, ctx.effort),
+    system: `Você é o agente "${type.name}" do Strata AI${type.role ? ` (${type.role})` : ''}, executando esta missão sozinho, dentro das suas permissões (${(type.permissions || []).join(', ') || 'nenhuma'}). ${canWrite ? 'Implemente apenas o que a missão pede, sem sair do escopo.' : 'Você NÃO tem permissão de escrita: apenas analise e relate, sem alterar arquivos.'} Responda em pt-BR.\n${ctx.rules}`,
+    user: [
+      missionHeader(ctx).trim(),
+      `Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}`,
+      canWrite ? 'Documente o que você fez no arquivo RELATORIO-TRILHA-1.md (crie-o na raiz do repositório).' : '',
+      'Encerre com a ação finish e result no formato {"files_changed":["caminho/relativo", ...],"summary":"resumo em pt-BR do que foi feito","blockers":["..."]}.',
+    ].filter(Boolean).join('\n\n'),
+  });
+  ctx.setPhase('report');
+  if (!run.finished || !run.result || typeof run.result.summary !== 'string') {
+    return blockedReport(ctx, `O agente ${type.name} não concluiu: ${run.error || 'sem resultado'}`);
+  }
+  const blockers = Array.isArray(run.result.blockers) ? run.result.blockers : [];
+  const workerResults = [{
+    files_changed: canWrite && Array.isArray(run.result.files_changed) ? run.result.files_changed : [],
+    summary: run.result.summary,
+    blockers,
+  }];
+  const verification = {
+    passed: blockers.length === 0,
+    retryable: false,
+    feedback: `Agente único (${type.name}) sem revisão independente do Revisor/QA — confira o diff antes de aprovar.`,
+    blockers,
+  };
+  return buildReport(ctx, { workerResults, verification, plan: null });
+}
+
 // ---------- planning: só Arquiteto, sem alterar código ----------
 async function runPlanning(ctx) {
   ctx.setPhase('inspect');
   const run = await runTracked(ctx, {
-    llm: ctx.llm, role: 'Arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
+    llm: ctx.llm, role: 'Arquiteto', agentTypeId: 'arquiteto', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.planner, ctx.maxSteps, ctx.effort),
     system: `Você é o Arquiteto do time agêntico da Clyro, em modo SOMENTE PLANEJAMENTO. Produza um plano detalhado e acionável SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Leia só os arquivos relevantes. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\n${ctx.effort.id === 'prototype' ? 'Entregue um plano enxuto e direto (passos essenciais, sem detalhamento excessivo) da missão:' : ctx.effort.id === 'full' ? 'Entregue o plano mais detalhado possível da missão, com alternativas consideradas, riscos e mitigação, critérios de aceite e estratégia de testes:' : 'Entregue o plano da missão:'} objetivo, abordagem, tarefas concretas em ordem (com arquivos envolvidos e critério de pronto), riscos, estimativa de esforço e o modo de execução recomendado (time completo, frontend, backend, correção rápida ou documentação). NÃO altere arquivos. Encerre com a ação finish e result no formato {"plan":"plano detalhado em markdown (pt-BR)","tasks":[{"id":"...","title":"...","track":"...","files":["..."],"done_when":"..."}],"risks":["..."],"estimate":"...","recommended_mode":"full|frontend|backend|quick-fix|docs"}.`,
@@ -325,7 +440,7 @@ async function runPlanning(ctx) {
 async function runReview(ctx) {
   ctx.setPhase('verify');
   const run = await runTracked(ctx, {
-    llm: ctx.llm, role: 'Revisor/QA', workdir: ctx.workdir, onStep: ctx.onStep,
+    llm: ctx.llm, role: 'Revisor/QA', agentTypeId: 'revisor-qa', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(BUDGETS.reviewer, ctx.maxSteps, ctx.effort),
     system: `Você é o Revisor/QA do time agêntico da Clyro, em modo AUDITORIA. Examine o repositório/branch e aponte problemas com evidências, SEM alterar nenhum arquivo: use apenas leitura (list_files, read_file, git de leitura). Você pode propor correções no relatório, mas não as implemente. Responda em pt-BR.\n${ctx.rules}`,
     user: `${missionHeader(ctx)}Arquivos na raiz do repositório (resumo):\n${ctx.topLevel}\n\n${ctx.effort.id === 'prototype' ? 'Auditoria rápida: aponte apenas os problemas mais evidentes e graves.' : ctx.effort.id === 'full' ? 'Auditoria profunda: correção, segurança, segredos expostos, testes, desempenho, consistência e dívida técnica, com evidências.' : 'Audite o que a missão pede (ou, sem foco específico: correção, segurança, segredos expostos, testes e consistência).'} Para cada achado: severidade (alta/média/baixa), arquivo, evidência e correção proposta. NÃO altere arquivos. Encerre com a ação finish e result no formato {"passed":true,"summary":"resumo da auditoria em pt-BR","findings":[{"severity":"alta|média|baixa","file":"...","evidence":"...","fix":"..."}],"blockers":[]}. "passed" é true apenas se não houver achado de severidade alta.`,
@@ -357,8 +472,17 @@ async function runReview(ctx) {
 
 async function runWorker(ctx, track, index, role, { lean = false, focus = '', repairFeedback = '' } = {}) {
   const trackFile = `RELATORIO-TRILHA-${index + 1}.md`;
+  const workerTypeId = {
+    'Engenheiro de Dados': 'dados',
+    'Engenheiro Backend & Dados': 'dados',
+    'Engenheiro de Plataforma': 'plataforma',
+    'Engenheiro Frontend': 'frontend',
+    'Engenheiro generalista': 'generalista',
+    'Engenheiro de documentação': 'documentacao',
+  }[role] || WORKER_TYPE_IDS[index] || null;
   const run = await runTracked(ctx, {
     llm: ctx.llm,
+    agentTypeId: workerTypeId,
     role: `${role} (Trilha ${index + 1}: ${track.name})`,
     workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(lean ? BUDGETS.workerLean : BUDGETS.worker, ctx.maxSteps, ctx.effort),
@@ -384,7 +508,7 @@ async function runWorker(ctx, track, index, role, { lean = false, focus = '', re
 
 async function runVerifier(ctx, results, { light = false, label = 'Revisor/QA' } = {}) {
   const run = await runTracked(ctx, {
-    llm: ctx.llm, role: label, workdir: ctx.workdir, onStep: ctx.onStep,
+    llm: ctx.llm, role: label, agentTypeId: 'revisor-qa', workdir: ctx.workdir, onStep: ctx.onStep,
     ...budgetFor(light ? BUDGETS.verifierLight : BUDGETS.verifier, ctx.maxSteps, ctx.effort),
     system: `Você é o ${label} do time agêntico da Clyro. Verificação: revisar arquivos, commits e, quando houver, os testes feitos. Confira que tudo ficou dentro do escopo e das regras do time. Você tem poder de veto: nada passa sem a sua aprovação.${light || ctx.effort.id === 'prototype' ? ' Verificação leve e econômica: foque no essencial — o pedido foi cumprido, arquivos existem, sem segredos, sem sair do escopo.' : ''}${ctx.effort.id === 'full' ? ' Verificação profunda (dedicação completa): além do essencial, confira casos de borda, tratamento de erros, testes existentes rodando quando aplicável, documentação e consistência com o restante do projeto.' : ''} Responda em pt-BR.\n${ctx.rules}`,
     user: `Missão: ${ctx.mission}.\n\nResultados da implementação:\n${JSON.stringify(results, null, 2)}\n\nVerifique: (1) o que foi pedido está implementado e é consistente com o plano; (2) os arquivos criados/alterados existem; (3) nenhum segredo ou valor de .env aparece nos arquivos; (4) nenhum .env foi lido ou alterado; (5) commits locais feitos com mensagens claras; (6) nada fora do escopo foi executado, instalado, aplicado ou publicado; nenhum dado sensível foi alterado; (7) nenhum deploy foi feito, salvo se a missão pedir. Encerre com a ação finish e result no formato {"passed":true,"retryable":false,"feedback":"...","blockers":[]}. "passed" só é true se TODOS os pontos passarem. "retryable" é true quando os problemas podem ser corrigidos com uma rodada de reparo.`,
@@ -415,11 +539,20 @@ function unionFiles(results) {
 }
 
 function modeLines(ctx) {
+  const agents = ctx.mode.id === 'agent' && ctx.singleType
+    ? [ctx.singleType.name] : ctx.mode.agents;
   return [
     `**Modo de execução:** ${ctx.mode.label} (~${ctx.mode.estimatePct}% do consumo do time completo em nível médio)`,
     `**Nível de dedicação:** ${ctx.effort.label} (×${ctx.effort.multiplier} — estimativa combinada ~${combinedEstimatePct(ctx.mode.id, ctx.effort.id)}%)`,
-    `**Agentes que atuaram:** ${ctx.mode.agents.join(', ')}`,
+    `**Agentes que atuaram:** ${agents.join(', ')}`,
+    ...(ctx.modelNotes && ctx.modelNotes.length
+      ? ctx.modelNotes.map((n) => `**Modelo do agente:** ${n}`) : []),
   ];
+}
+
+function reportAgents(ctx) {
+  return ctx.mode.id === 'agent' && ctx.singleType
+    ? [ctx.singleType.name] : ctx.mode.agents;
 }
 
 async function blockedReport(ctx, reason) {
@@ -444,7 +577,7 @@ async function blockedReport(ctx, reason) {
     phase: ctx.phases.current || 'inspect',
     team_mode: ctx.mode.id,
     effort_level: ctx.effort.id,
-    agents: ctx.mode.agents,
+    agents: reportAgents(ctx),
     estimate_pct: combinedEstimatePct(ctx.mode.id, ctx.effort.id),
     files_changed: [],
     commits: ctx.commits,
@@ -491,7 +624,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     ...(ctx.references.length ? ['## Arquivos de referência', '', ...ctx.references.map((r) => `- ${r.name}`), ''] : []),
     `## O que foi feito`,
     ``,
-    ...workerResults.map((r, i) => `- **${ctx.mode.agents[Math.min(i + (ctx.mode.id === 'full' ? 1 : 0), ctx.mode.agents.length - 1)] || `Trilha ${i + 1}`}:** ${r.summary}`),
+    ...workerResults.map((r, i) => `- **${reportAgents(ctx)[Math.min(i + (ctx.mode.id === 'full' ? 1 : 0), Math.max(0, reportAgents(ctx).length - 1))] || `Trilha ${i + 1}`}:** ${r.summary}`),
     ``,
     ...extraSections.flatMap(([title, body]) => [`## ${title}`, '', body, '']),
     `## Arquivos alterados`,
@@ -527,7 +660,7 @@ async function buildReport(ctx, { workerResults, verification, plan, extraSectio
     phase: 'report',
     team_mode: ctx.mode.id,
     effort_level: ctx.effort.id,
-    agents: ctx.mode.agents,
+    agents: reportAgents(ctx),
     estimate_pct: combinedEstimatePct(ctx.mode.id, ctx.effort.id),
     files_changed: filesChanged,
     commits: ctx.commits,

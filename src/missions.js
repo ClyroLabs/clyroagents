@@ -78,7 +78,10 @@ export class MissionStore {
         );
         if (res.ok) {
           for (const row of await res.json()) {
-            if (row.record && row.record.id) this.missions.set(row.record.id, row.record);
+            // Linhas reservadas (ex.: __strata_state__) não são missões.
+            if (row.record && row.record.id && !String(row.record.id).startsWith('__')) {
+              this.missions.set(row.record.id, row.record);
+            }
           }
           console.log(`Missões restauradas do Supabase: ${this.missions.size}.`);
         } else {
@@ -139,7 +142,7 @@ export class MissionStore {
     return this._saveQueue;
   }
 
-  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [] }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [], orgId = null, agentTypeId = null, agentTypeName = null, apiKeyId = null, webhookUrl = null }) {
     const id = randomUUID();
     const record = {
       id,
@@ -177,6 +180,14 @@ export class MissionStore {
       memoryUsedCount: memoryEnabled === false ? 0 : Math.max(0, Math.floor(Number(memoryUsedCount) || 0)),
       memoryTypes: memoryEnabled === false ? [] : [...new Set(Array.isArray(memoryTypes) ? memoryTypes : [])],
       usage: null,
+      // Workspace dono, tipo de agente (modo agent), chave de API que
+      // criou e webhook de conclusão — sem segredos.
+      orgId: orgId || null,
+      agentTypeId: agentTypeId || null,
+      agentTypeName: agentTypeName || null,
+      apiKeyId: apiKeyId || null,
+      webhookUrl: webhookUrl || null,
+      webhookDelivery: null,
       updatedAt: new Date().toISOString(),
     };
     this.missions.set(id, record);
@@ -216,6 +227,10 @@ export class MissionStore {
       llm: m.llm ? { provider: m.llm.provider || null, model: m.llm.model || null, chain: m.llm.chain || undefined } : null,
       llm_engines: (m.report && m.report.llm_engines) || null,
       error: m.error || null,
+      orgId: m.orgId || null,
+      agentTypeId: m.agentTypeId || null,
+      agentTypeName: m.agentTypeName || null,
+      apiKeyId: m.apiKeyId || null,
       archivedAt: m.archivedAt || null,
       anomalies: detectAnomalies(m, all),
     }));
@@ -357,12 +372,19 @@ let queue = Promise.resolve();
 // selecionadas) vivem só nesta closure em memória: não vão para o
 // registro, o disco nem o Supabase. Do relatório só saem os learnings
 // novos extraídos ao fim (para o painel salvar na memória do projeto).
-export function enqueueMission(store, config, id, llmEngines = null, references = [], projectMemory = null) {
-  queue = queue.then(() => executeMission(store, config, id, llmEngines, references, projectMemory)).catch(() => {});
+export function enqueueMission(store, config, id, llmEngines = null, references = [], projectMemory = null, extras = {}) {
+  queue = queue.then(() => executeMission(store, config, id, llmEngines, references, projectMemory, extras)).catch(() => {});
   return queue;
 }
 
-async function executeMission(store, config, id, llmEngines = null, references = [], projectMemory = null) {
+async function executeMission(store, config, id, llmEngines = null, references = [], projectMemory = null, extras = {}) {
+  const notifyAllowed = extras.notifyAllowed !== false;
+  const finishHooks = () => {
+    if (notifyAllowed) notifyMissionDone(config, store.get(id)).catch(() => {});
+    if (typeof extras.onFinished === 'function') {
+      Promise.resolve(extras.onFinished(store.get(id))).catch(() => {});
+    }
+  };
   const memoryEnabled = !projectMemory || projectMemory.enabled !== false;
   const projectMemories = memoryEnabled && Array.isArray(projectMemory?.memories)
     ? projectMemory.memories
@@ -382,7 +404,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
     await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
   } catch (err) {
     await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao clonar o repositório: ${err.message}`, secrets) });
-    notifyMissionDone(config, store.get(id)).catch(() => {});
+    finishHooks();
     return;
   }
 
@@ -393,7 +415,7 @@ async function executeMission(store, config, id, llmEngines = null, references =
       await store.update(id, { references: refsMeta });
     } catch (err) {
       await store.update(id, { status: 'failed', phase: 'references', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao gravar arquivos de referência: ${err.message}`, secrets) });
-      notifyMissionDone(config, store.get(id)).catch(() => {});
+      finishHooks();
       return;
     }
   }
@@ -407,6 +429,8 @@ async function executeMission(store, config, id, llmEngines = null, references =
     mission: record.mission,
     projectMemories,
     memoryEnabled,
+    agentTypes: extras.agentTypes || null,
+    agentType: extras.agentType || null,
     repoUrl: record.repo_url,
     references: refsMeta,
     durationDays: record.durationDays || null,
@@ -427,14 +451,16 @@ async function executeMission(store, config, id, llmEngines = null, references =
 
   if (report.status === 'failed') {
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error, usage: aggregateUsage(usageTracker.byAgent, usageTracker.events) });
-    notifyMissionDone(config, store.get(id)).catch(() => {});
+    finishHooks();
     return;
   }
 
   // Modos sem alteração de código (planejamento/revisão): qualquer escrita
   // indevida do agente é desfeita — o clone volta ao commit base e aprovar
   // apenas registra a decisão, sem push vazio.
-  if (!teamModeInfo(record.teamMode || 'full').modifiesCode && record.baseSha) {
+  const agentReadOnly = record.teamMode === 'agent'
+    && !(extras.agentType?.permissions || []).includes('repo:write');
+  if ((!teamModeInfo(record.teamMode || 'full').modifiesCode || agentReadOnly) && record.baseSha) {
     await gitIn(record.workdir, ['reset', '--hard', record.baseSha]).catch(() => {});
     await gitIn(record.workdir, ['clean', '-fd', '-e', '.strata-referencias']).catch(() => {});
   }
@@ -526,5 +552,5 @@ async function executeMission(store, config, id, llmEngines = null, references =
     report,
     usage: report.usage || aggregateUsage(usageTracker.byAgent, usageTracker.events),
   });
-  notifyMissionDone(config, store.get(id)).catch(() => {});
+  finishHooks();
 }

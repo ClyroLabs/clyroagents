@@ -108,8 +108,11 @@ function validGitArgs(args) {
   });
 }
 
-export function createTools(workdir) {
-  return {
+// allowedTools (opcional): lista de ferramentas permitidas ao agente
+// conforme o tipo/permissões dele no dashboard. Ferramenta fora da
+// lista é negada aqui no servidor, mesmo se o modelo tentar chamá-la.
+export function createTools(workdir, allowedTools = null) {
+  const tools = {
     async list_files({ path: p = '.' } = {}) {
       const rel = p === '.' ? '' : normalizeRepoPath(p);
       if (rel === null) return fail(`Caminho inválido: ${p}`);
@@ -169,4 +172,14 @@ export function createTools(workdir) {
       return runExecFile('git', args, { cwd: workdir });
     },
   };
+  if (Array.isArray(allowedTools)) {
+    for (const name of Object.keys(tools)) {
+      if (!allowedTools.includes(name)) {
+        tools[name] = async () => fail(
+          `Ferramenta ${name} não permitida para este agente (permissões do tipo de agente no dashboard Strata AI).`,
+        );
+      }
+    }
+  }
+  return tools;
 }

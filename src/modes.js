@@ -60,6 +60,17 @@ export const TEAM_MODES = {
     modifiesCode: true,
     description: 'README, guias, comentários e textos técnicos.',
   },
+  // Agente único escolhido no dashboard/API (agent_type_id): quem atua,
+  // com quais instruções, ferramentas e permissões, é o tipo de agente.
+  // Sem agent_type_id a criação é recusada no servidor.
+  agent: {
+    id: 'agent',
+    label: 'Agente único',
+    agents: ['Agente único'],
+    estimatePct: 30,
+    modifiesCode: true,
+    description: 'Um tipo de agente do dashboard executa a missão sozinho, nas permissões dele.',
+  },
 };
 
 export const DEFAULT_TEAM_MODE = 'full';

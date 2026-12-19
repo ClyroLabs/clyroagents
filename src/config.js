@@ -28,9 +28,9 @@ export function missingLlmMessage() {
     '',
     '     Outras bases compatíveis com OpenAI:',
     '       Gemini (Google AI Studio): LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/',
-    '                                 LLM_MODEL=gemini-2.5-flash',
+    '                                 LLM_MODEL=gemini-3.8-flash',
     '       OpenRouter:               LLM_BASE_URL=https://openrouter.ai/api/v1',
-    '                                 LLM_MODEL=<modelo>:free (ex.: meta-llama/llama-3.3-70b-instruct:free)',
+    '                                 LLM_MODEL=<modelo>:free (ex.: openrouter/free)',
     '',
     '  2) Anthropic nativo:',
     '       ANTHROPIC_API_KEY=<sua chave>  (modelo opcional: ANTHROPIC_MODEL)',
@@ -182,15 +182,15 @@ export function loadConfig(env = process.env) {
 // provedor do ambiente (config.llm), como sempre.
 export const MISSION_LLM_PROVIDERS = {
   groq: { provider: 'openai-compatible', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b' },
-  gemini: { provider: 'openai-compatible', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
-  openrouter: { provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'meta-llama/llama-3.3-70b-instruct:free' },
+  gemini: { provider: 'openai-compatible', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash' },
+  openrouter: { provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'openrouter/free' },
   openai: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o' },
   anthropic: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514' },
   xai: { provider: 'openai-compatible', baseUrl: 'https://api.x.ai/v1', model: 'grok-4' },
   custom: { provider: 'openai-compatible', baseUrl: '', model: '' },
 };
 
-function isPrivateHost(hostname) {
+export function isPrivateHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
   if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return true;

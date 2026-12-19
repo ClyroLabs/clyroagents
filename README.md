@@ -411,3 +411,46 @@ memória, filtro por `workspace_id` + `repo_url` normalizado, top-k por
 similaridade semântica). O contrato com o serviço não muda: continuam
 chegando ≤8 itens por missão e saindo `learnings` no relatório — só a
 origem da seleção muda.
+
+## Strata AI v2 — dashboard de agentes, permissões, API e copiloto (19/12/2026)
+
+- **Dashboard de agentes** no painel (view *Agents*): estado ao vivo de cada
+  agente derivado das missões (ocioso/rodando/aguardando revisão/falhou/
+  desativado), missão atual, última atividade e monitor de missões com
+  leitura de relatório/diff e aprovar/rejeitar (publicação só com permissão).
+- **Tipos de agente (CRUD)**: nome, papel, instruções, provedor/modelo,
+  ferramentas e permissões. Os padrões do time (Arquiteto, Dados, Plataforma,
+  Frontend, Revisor/QA, generalista, documentação) são editáveis e podem ser
+  desativados — missão que precisa de papel desativado é bloqueada com motivo.
+  Tipo novo pode receber missão sozinho via `agent_type_id`, nas permissões
+  dele: ferramenta negada nem é anunciada ao modelo e é barrada no servidor.
+  O modelo do tipo só troca quando o provedor combina com o motor da missão
+  (tipo de agente nunca guarda chave de provedor).
+- **Copiloto de personas** (`POST /copilot/persona`): descreva nicho,
+  habilidades, formação ou objetivo e receba uma persona completa sugerida
+  (nome, papel, instruções, habilidades, ferramentas e permissões de
+  privilégio mínimo, provedor/modelo). Saída do LLM é validada no servidor
+  (schema, tamanhos, listas permitidas, teto do solicitante); nada é criado
+  sem revisão e confirmação humana no formulário. Rate limit 10/min.
+- **Permissões por usuário e por agente**, aplicadas no servidor: o painel
+  envia o token do Supabase Auth (`X-Panel-Token`), o servidor valida com o
+  provedor e relê papel/workspace do banco. Operador começa sem aprovar/
+  publicar, sem gerenciar agentes/chaves/permissões; Master concede na view
+  *Agents*. Negado = HTTP 403. Toda mudança entra na auditoria.
+- **API de integração** (`/api/v1`): chaves `strata_live_…` geradas/revogáveis
+  no dashboard (mostradas uma vez, só hash guardado), escopos, rate limit
+  fail-closed, logs e webhook de conclusão assinado (HMAC-SHA256).
+  Documentação com exemplos curl em `docs/API-INTEGRACAO.md` e no dashboard.
+- **Persistência do estado novo** (tipos, permissões, chaves, auditoria,
+  logs): arquivo local + espelho no Supabase do painel numa linha reservada
+  de `panel_missions` (`__strata_state__`, `organization_id` nulo — invisível
+  ao cliente pelo RLS, acessível só via service_role no servidor). Sem DDL
+  manual. Próximo passo sugerido: migrar para tabelas próprias
+  (`agent_types`, `user_permissions`, `api_keys`, `audit_log`) com RLS quando
+  houver janela para aplicar SQL no Supabase.
+- **Limites honestos**: a `TEAM_API_KEY` legada continua com poder total nas
+  rotas do painel (compatibilidade) — quem a tem dispensa login; permissões
+  por usuário valem para quem entra pelo login do painel. Permissões de
+  agente `supabase:*`/`deploy`/`messages:send` não têm ferramenta própria
+  exposta aos agentes hoje: são registradas, limitam publicação/notificação
+  da missão do agente e o restante é negado por construção.
