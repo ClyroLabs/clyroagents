@@ -18,6 +18,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isPrivateHost } from './config.js';
+import { DEFAULT_AUTOMATION_RULES, validateAutomationRules } from './automation.js';
 
 export const STATE_ROW_ID = '__strata_state__';
 
@@ -84,6 +85,7 @@ function emptyOrg(now) {
     apiKeys: [],
     audit: [],
     apiLogs: [],
+    automationRules: { ...DEFAULT_AUTOMATION_RULES },
   };
 }
 
@@ -328,6 +330,7 @@ export class StrataState {
     org.apiKeys = org.apiKeys || [];
     org.audit = org.audit || [];
     org.apiLogs = org.apiLogs || [];
+    org.automationRules = validateAutomationRules(org.automationRules || {});
     return org;
   }
 
@@ -446,6 +449,20 @@ export class StrataState {
     this.audit(orgId, actor, 'agent_type.delete', id, type.name);
     await this.save();
     return type;
+  }
+
+  // ----- regras de automação de missões -----
+  automationRules(orgId) {
+    return { ...this.org(orgId).automationRules };
+  }
+
+  async setAutomationRules(orgId, input, actor) {
+    const rules = validateAutomationRules(input, this.org(orgId).automationRules);
+    this.org(orgId).automationRules = rules;
+    this.audit(orgId, actor, 'automation.rules_update', null,
+      `enabled=${rules.enabled} publish=${rules.autoApprovePublish} retry=${rules.autoRetry} maxAttemptsPerDay=${rules.maxAttemptsPerDay}`);
+    await this.save();
+    return rules;
   }
 
   // ----- permissões por usuário -----

@@ -50,9 +50,11 @@ import {
 } from './src/strata-state.js';
 import { resolvePanelUser } from './src/panel-auth.js';
 import { validateCopilotBrief, suggestPersona } from './src/copilot.js';
+import { evaluateMission, shouldAutoArchive, tokensToday } from './src/automation.js';
+import { notifyEscalation } from './src/notify.js';
 import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 let config;
 try {
@@ -80,9 +82,121 @@ function missionExtras(record) {
     agentType,
     notifyAllowed: !agentType || (agentType.permissions || []).includes('messages:send')
       || record.teamMode !== 'agent',
-    onFinished: (finished) => deliverWebhook(finished),
+    onFinished: async (finished) => {
+      await deliverWebhook(finished).catch(() => {});
+      await runAutomation(finished).catch((err) =>
+        console.error(`Automação da missão ${finished?.id}: ${err.message}`));
+    },
   };
 }
+
+
+// ---------- motor de automação de missões ----------
+// Decisão automática auditada ao fim de cada missão (e na varredura):
+// publica, redispara dentro do limite, arquiva ou escala para humano.
+// Nunca amplia permissão nem envia a terceiro (src/automation.js).
+const automationActor = { type: 'automation', userId: null, email: null, role: 'automation' };
+
+async function runAutomation(record, { manual = false } = {}) {
+  if (!record) return null;
+  const orgId = record.orgId || 'legacy';
+  const rules = state.automationRules(orgId);
+  const all = [...store.missions.values()];
+  const decision = evaluateMission(record, { rules, missions: all });
+  if (decision.action === 'none') return decision;
+  const stamp = {
+    action: decision.action, at: new Date().toISOString(),
+    reasons: decision.reasons, checks: decision.checks || [],
+    attempts: decision.attempts ?? null, manual,
+  };
+  const audit = (detail) => {
+    state.audit(orgId, automationActor, `automation.${decision.action}`, record.id, detail);
+    state.saveSoon();
+  };
+  if (decision.action === 'archive') {
+    await store.update(record.id, {
+      automation: { ...(record.automation || {}), decision: stamp },
+      archivedAt: new Date().toISOString(),
+    });
+    audit(decision.reasons.join(' '));
+    return decision;
+  }
+  if (decision.action === 'publish') {
+    try {
+      const publish = await approveAndPublish(store, config, record.id,
+        { deployTarget: rules.deployTarget });
+      if (publish.status === 'publish-failed') throw new Error('Deploy falhou na publicação automática.');
+      await store.update(record.id, {
+        automation: { ...(record.automation || {}), decision: stamp, escalation: null },
+        ...(rules.autoArchive ? { archivedAt: new Date().toISOString() } : {}),
+      });
+      audit(`Publicada automaticamente (${publish.status}) e ${rules.autoArchive ? 'arquivada' : 'aguardando arquivamento'}.`);
+    } catch (err) {
+      const escalation = {
+        category: 'publicacao', at: new Date().toISOString(),
+        reason: `Publicação automática falhou: ${err.message}`,
+      };
+      await store.update(record.id, {
+        automation: { ...(record.automation || {}), decision: stamp, escalation },
+      });
+      audit(escalation.reason);
+      if (rules.notifyEscalations) notifyEscalation(config, store.get(record.id), escalation).catch(() => {});
+    }
+    return decision;
+  }
+  if (decision.action === 'retry') {
+    const rootId = record.automation?.rootId || record.id;
+    const attempt = (record.automation?.attempt || 1) + 1;
+    const feedback = decision.reasons.join(' ');
+    const retry = store.create({
+      mission: `${record.mission}\n\n[Redisparo automático — tentativa ${attempt}. Corrija o motivo da reprovação/falha anterior sem repetir o erro: ${feedback}]`,
+      repo_url: record.repo_url, branch: record.branch,
+      teamMode: record.teamMode, effortLevel: record.effortLevel,
+      orgId: record.orgId, agentTypeId: record.agentTypeId,
+      agentTypeName: record.agentTypeName, apiKeyId: record.apiKeyId,
+      webhookUrl: record.webhookUrl,
+      automation: { rootId, attempt, decision: null, escalation: null, parentId: record.id },
+    });
+    await store.save();
+    await store.update(record.id, {
+      automation: { ...(record.automation || {}), decision: stamp, supersededBy: retry.id },
+      archivedAt: new Date().toISOString(),
+    });
+    audit(`Redisparada como tentativa ${attempt} (nova missão ${retry.id}). Chaves do cliente não são persistidas: o redisparo usa o motor da plataforma.`);
+    enqueueMission(store, config, retry.id, null, [], null, missionExtras(retry));
+    return { ...decision, retryId: retry.id };
+  }
+  // escalate: fila de atenção humana, sem gastar mais tokens.
+  const escalation = {
+    category: decision.category || 'revisao', at: new Date().toISOString(),
+    reason: decision.reasons.join(' '),
+  };
+  await store.update(record.id, {
+    automation: { ...(record.automation || {}), decision: stamp, escalation },
+  });
+  audit(escalation.reason);
+  if (rules.notifyEscalations) {
+    notifyEscalation(config, store.get(record.id), escalation).catch(() => {});
+  }
+  return decision;
+}
+
+// Varredura periódica: só arquiva encerrada antiga já decidida/escalada.
+// Publicar/redisparar só acontece ao fim da missão ou no "executar agora"
+// do painel — missão antiga pendente nunca publica sozinha no deploy.
+async function automationSweep() {
+  for (const record of [...store.missions.values()]) {
+    const rules = state.automationRules(record.orgId || 'legacy');
+    if (shouldAutoArchive(record, rules)) {
+      await store.update(record.id, { archivedAt: new Date().toISOString() }).catch(() => {});
+      state.audit(record.orgId || 'legacy', automationActor,
+        'automation.archive', record.id, `Arquivada após ${rules.archiveAfterDays} dia(s) sem ação.`);
+    }
+  }
+  state.saveSoon();
+}
+setInterval(() => automationSweep().catch(() => {}), 60 * 60 * 1000).unref?.();
+automationSweep().catch(() => {});
 
 // Missões na fila sobrevivem ao reinício: re-enfileira com o motor da
 // plataforma (chaves do cliente não são persistidas, por segurança).
@@ -362,6 +476,15 @@ async function createMission(body, actor) {
   } catch (err) {
     throw Object.assign(err, { status: err.status || 400 });
   }
+  const rules = state.automationRules(actor.orgId);
+  if (rules.enabled && rules.tokenBudgetPerDay > 0) {
+    const used = tokensToday([...store.missions.values()], actor.orgId);
+    if (used >= rules.tokenBudgetPerDay) {
+      throw Object.assign(new Error(
+        `Orçamento diário de tokens do workspace estourado (${used} de ${rules.tokenBudgetPerDay}). Missão cortada pela automação para não desperdiçar; ajuste o teto em Automação ou aguarde amanhã.`,
+      ), { status: 429 });
+    }
+  }
   const record = store.create({
     mission, repo_url: repoUrl, branch,
     llmMeta: engines.length
@@ -437,7 +560,7 @@ const server = http.createServer(async (req, res) => {
         status: 'ok', provider: config.llm.provider, model: config.llm.model,
         version: VERSION,
         features: ['agents-dashboard', 'agent-types-crud', 'user-permissions',
-          'api-keys', 'integration-api-v1', 'webhooks', 'persona-copilot'],
+          'api-keys', 'integration-api-v1', 'webhooks', 'persona-copilot', 'mission-automation'],
       });
     }
 
@@ -540,6 +663,54 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/integrations/status') {
       return sendJson(req, res, 200, buildIntegrationsStatus(config));
+    }
+
+
+    // ----- automação de missões (regras, fila de atenção, executar) -----
+    if (parts[0] === 'automation') {
+      if (req.method === 'GET' && parts[1] === 'rules' && parts.length === 2) {
+        requirePerm(actor, 'missions:read', 'ver as regras de automação');
+        return sendJson(req, res, 200, { rules: state.automationRules(actor.orgId) });
+      }
+      if (req.method === 'PUT' && parts[1] === 'rules' && parts.length === 2) {
+        if (actor.role !== 'master') requirePerm(actor, 'permissions:manage', 'editar as regras de automação');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        let rules;
+        try { rules = await state.setAutomationRules(actor.orgId, body.rules || body, actor); }
+        catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+        return sendJson(req, res, 200, { rules });
+      }
+      if (req.method === 'GET' && parts[1] === 'attention' && parts.length === 2) {
+        requirePerm(actor, 'missions:read', 'ver a fila de atenção');
+        const attention = visibleMissions(actor, true)
+          .map((m) => store.get(m.id))
+          .filter((m) => m && !m.archivedAt && m.automation?.escalation
+            && !m.review && m.publish?.status !== 'published')
+          .map((m) => ({
+            id: m.id, mission: m.mission, repo_url: m.repo_url, status: m.status,
+            finishedAt: m.finishedAt, escalation: m.automation.escalation,
+            decision: m.automation.decision || null,
+          }));
+        const decisions = state.org(actor.orgId).audit
+          .filter((a) => String(a.action).startsWith('automation.')).slice(0, 30);
+        return sendJson(req, res, 200, { attention, decisions });
+      }
+      if (req.method === 'POST' && parts[1] === 'run' && parts.length === 2) {
+        if (actor.role !== 'master') requirePerm(actor, 'missions:approve', 'executar a automação agora');
+        const pending = visibleMissions(actor, true)
+          .map((m) => store.get(m.id))
+          .filter((m) => m && !m.archivedAt
+            && ['completed', 'blocked', 'failed'].includes(m.status)
+            && !m.review && m.publish?.status !== 'published');
+        const results = [];
+        for (const m of pending) {
+          const d = await runAutomation(m, { manual: true }).catch((err) =>
+            ({ action: 'error', reasons: [err.message] }));
+          results.push({ id: m.id, action: d?.action || 'none', reasons: d?.reasons || [] });
+        }
+        await automationSweep();
+        return sendJson(req, res, 200, { evaluated: results.length, results });
+      }
     }
 
     // ----- tipos de agente (dashboard) -----

@@ -112,3 +112,39 @@ export async function notifyMissionDone(config, record, fetchImpl = fetch) {
     return { sent: false, reason: 'rede' };
   }
 }
+
+// Escalação humana: só o que realmente precisa do responsável chega no
+// WhatsApp (acesso, limite, sensível, orçamento, tentativas esgotadas).
+export function escalationText(record, escalation) {
+  return [
+    '⚠️ Strata: uma missão precisa de você',
+    `Missão: ${excerpt(record.mission)}`,
+    `Motivo: ${excerpt(escalation?.reason || 'revisão humana necessária', 300)}`,
+    'Abra o painel em Automação → Fila de atenção para decidir.',
+  ].join('\n');
+}
+
+export async function notifyEscalation(config, record, escalation, fetchImpl = fetch) {
+  const notify = config?.notify;
+  if (!notifyEnabled(notify)) return { sent: false, reason: 'desativado' };
+  try {
+    const payload = notify.whatsappTemplate
+      ? buildWhatsAppPayload(notify, { ...record, status: 'blocked' })
+      : {
+          messaging_product: 'whatsapp', to: notify.whatsappTo, type: 'text',
+          text: { body: escalationText(record, escalation) },
+        };
+    const res = await fetchImpl(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${notify.whatsappPhoneNumberId}/messages`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${notify.whatsappToken}` },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    if (!res.ok) return { sent: false, reason: `http-${res.status}` };
+    return { sent: true };
+  } catch {
+    return { sent: false, reason: 'rede' };
+  }
+}

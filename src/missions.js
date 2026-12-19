@@ -142,7 +142,7 @@ export class MissionStore {
     return this._saveQueue;
   }
 
-  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [], orgId = null, agentTypeId = null, agentTypeName = null, apiKeyId = null, webhookUrl = null }) {
+  create({ mission, repo_url, branch, llmMeta, durationDays = null, referencesMeta = [], teamMode = 'full', effortLevel = 'medium', memoryEnabled = true, memoryUsedCount = 0, memoryTypes = [], orgId = null, agentTypeId = null, agentTypeName = null, apiKeyId = null, webhookUrl = null, automation = null }) {
     const id = randomUUID();
     const record = {
       id,
@@ -188,8 +188,11 @@ export class MissionStore {
       apiKeyId: apiKeyId || null,
       webhookUrl: webhookUrl || null,
       webhookDelivery: null,
+      // Automação: raiz/tentativa e última decisão automática (sem segredos).
+      automation: automation || { rootId: null, attempt: 1, decision: null, escalation: null },
       updatedAt: new Date().toISOString(),
     };
+    if (!record.automation.rootId) record.automation.rootId = id;
     this.missions.set(id, record);
     return record;
   }
@@ -232,6 +235,7 @@ export class MissionStore {
       agentTypeName: m.agentTypeName || null,
       apiKeyId: m.apiKeyId || null,
       archivedAt: m.archivedAt || null,
+      automation: m.automation || null,
       anomalies: detectAnomalies(m, all),
     }));
   }
