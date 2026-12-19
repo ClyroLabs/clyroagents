@@ -305,7 +305,10 @@ async function resolveActor(req, { allowApiKey = false } = {}) {
     };
   }
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  // Conector custom.clyroagents (cofre seguro) envia a TEAM_API_KEY em
+  // X-Team-Key; painel/automações antigas usam Authorization: Bearer.
+  const token = (header.startsWith('Bearer ') ? header.slice(7).trim() : '')
+    || String(req.headers['x-team-key'] || '').trim();
   if (token && teamKeyMatches(token)) {
     return {
       type: 'team-key', orgId: 'legacy', role: 'master',
