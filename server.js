@@ -404,7 +404,11 @@ async function approveMission(actor, id, body) {
   }
   requirePerm(actor, 'missions:approve', 'aprovar/publicar missão');
   const deployTarget = typeof body?.deploy_target === 'string' ? body.deploy_target : 'vercel';
-  if (deployTarget !== 'none') requirePerm(actor, 'deploy', 'fazer deploy de produção');
+  // Na API, o escopo missions:approve já é a concessão explícita de
+  // publicar; no painel, deploy é permissão separada do usuário.
+  if (deployTarget !== 'none' && actor.type === 'panel') {
+    requirePerm(actor, 'deploy', 'fazer deploy de produção');
+  }
   // Agente sem permissão de deploy: só o Master aprova a publicação.
   if (record.agentTypeId && actor.type === 'panel' && actor.role !== 'master') {
     const type = state.getAgentType(record.orgId || actor.orgId, record.agentTypeId);
@@ -469,7 +473,7 @@ const server = http.createServer(async (req, res) => {
           status = 200;
           return sendJson(req, res, status, {
             agents: deriveAgentStatus(state.listAgentTypes(actor.orgId),
-              visibleMissions(actor, true).map((m) => store.get(m.id))),
+              visibleMissions(actor, true).map((m) => store.get(m.id)).filter(Boolean)),
           }, { 'X-RateLimit-Remaining': String(rate.remaining) });
         }
         if (req.method === 'GET' && parts[2] === 'missions' && parts.length === 3) {
@@ -547,7 +551,7 @@ const server = http.createServer(async (req, res) => {
         }
         return sendJson(req, res, 200, {
           agents: deriveAgentStatus(state.listAgentTypes(actor.orgId),
-            visibleMissions(actor, true).map((m) => store.get(m.id))),
+            visibleMissions(actor, true).map((m) => store.get(m.id)).filter(Boolean)),
           missions: visibleMissions(actor).slice(0, 20),
         });
       }
