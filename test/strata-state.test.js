@@ -117,21 +117,58 @@ test('ferramenta negada pela permissão é barrada no servidor', async () => {
   assert.equal(allowed.ok, true);
 });
 
-test('estado derivado: rodando, aguardando revisão, falhou, ocioso, desativado', () => {
+test('estado derivado: rodando/ocioso/desativado; revisão pendente é indicador, não estado', () => {
   const types = seedAgentTypes();
   types.find((t) => t.id === 'documentacao').active = false;
   const missions = [
     { id: 'm1', mission: 'rodando', status: 'running', phase: 'implement', teamMode: 'full', updatedAt: '2026-12-19T10:00:00Z' },
-    { id: 'm2', mission: 'revisar', status: 'completed', phase: 'report', teamMode: 'planning', updatedAt: '2026-12-19T09:00:00Z', finishedAt: '2026-12-19T09:00:00Z' },
+    { id: 'm2', mission: 'revisar', status: 'completed', phase: 'report', teamMode: 'planning', updatedAt: '2026-12-17T09:00:00Z', finishedAt: '2026-12-17T09:00:00Z' },
     { id: 'm3', mission: 'falhou', status: 'failed', phase: 'error', teamMode: 'review', updatedAt: '2026-12-19T11:00:00Z', finishedAt: '2026-12-19T11:00:00Z' },
+    // Arquivada sem decisão NÃO é pendência (arquivar é a saída).
+    { id: 'm4', mission: 'arquivada', status: 'completed', phase: 'report', teamMode: 'planning', updatedAt: '2026-12-16T09:00:00Z', finishedAt: '2026-12-16T09:00:00Z', archivedAt: '2026-12-18T09:00:00Z' },
+    // Rejeitada (review) e publicada também não são pendência.
+    { id: 'm5', mission: 'rejeitada', status: 'completed', phase: 'report', teamMode: 'planning', updatedAt: '2026-12-16T10:00:00Z', finishedAt: '2026-12-16T10:00:00Z', review: { decision: 'rejected' } },
   ];
   const status = Object.fromEntries(deriveAgentStatus(types, missions).map((a) => [a.id, a]));
   assert.equal(status.frontend.state, 'running');
-  assert.equal(status.arquiteto.state, 'awaiting_review');
-  assert.equal(status['revisor-qa'].state, 'failed');
+  // Pendência antiga não prende o selo: arquiteto está ocioso, com
+  // 1 pendência visível (a arquivada/rejeitada não contam).
+  assert.equal(status.arquiteto.state, 'idle');
+  assert.equal(status.arquiteto.pendingReview.count, 1);
+  assert.equal(status.arquiteto.pendingReview.oldestAt, '2026-12-17T09:00:00Z');
+  assert.equal(status.arquiteto.pendingReview.missions[0].id, 'm2');
+  assert.equal(status.arquiteto.currentMission, null);
+  // Falha é histórico/contador, não estado permanente.
+  assert.equal(status['revisor-qa'].state, 'idle');
+  assert.equal(status['revisor-qa'].missionsFailed, 1);
   assert.equal(status.generalista.state, 'idle');
   assert.equal(status.documentacao.state, 'disabled');
   assert.equal(status.frontend.currentMission.id, 'm1');
+});
+
+test('contadores e lista do agente usam a mesma definição (card × abas)', () => {
+  const types = seedAgentTypes();
+  const missions = [];
+  for (let i = 0; i < 25; i += 1) {
+    missions.push({
+      id: `f${i}`, mission: `falha ${i}`, status: 'failed', phase: 'error',
+      teamMode: 'review', updatedAt: `2026-12-${String(1 + (i % 18)).padStart(2, '0')}T10:00:00Z`,
+      finishedAt: '2026-12-18T10:00:00Z', error: 'boom',
+    });
+  }
+  missions.push(
+    { id: 'b1', mission: 'bloqueada', status: 'blocked', phase: 'verify', teamMode: 'review', updatedAt: '2026-12-18T11:00:00Z', finishedAt: '2026-12-18T11:00:00Z' },
+    { id: 'c1', mission: 'ok', status: 'completed', phase: 'report', teamMode: 'review', updatedAt: '2026-12-18T12:00:00Z', finishedAt: '2026-12-18T12:00:00Z', review: { decision: 'approved' } },
+  );
+  const qa = deriveAgentStatus(types, missions).find((a) => a.id === 'revisor-qa');
+  assert.equal(qa.missionsTotal, 27);
+  assert.equal(qa.missionsFailed, 25);
+  assert.equal(qa.missionsBlocked, 1);
+  assert.equal(qa.missionsCompleted, 1);
+  // Lista completa (sem corte de 20): a aba Falhas enxerga as 25.
+  assert.equal(qa.missions.length, qa.missionsTotal);
+  assert.equal(qa.missions.filter((m) => m.status === 'failed').length, qa.missionsFailed);
+  assert.equal(qa.missions.filter((m) => m.status === 'blocked').length, qa.missionsBlocked);
 });
 
 test('webhook: assinatura verifica com a chave e rejeita adulteração', () => {

@@ -175,9 +175,16 @@ export function validateScopesInput(input) {
 }
 
 // Estado ao vivo de cada agente, derivado das missões (não é telemetria
-// inventada): rodando = missão em execução cuja fase é do papel;
-// aguardando revisão = missão concluída/bloqueada sem decisão em que o
-// papel atuou; falhou = última missão do papel falhou; senão ocioso.
+// inventada). Selo principal honesto: desativado > rodando > ocioso.
+// "Aguardando revisão" NÃO é estado do agente: é pendência humana
+// (missão concluída/bloqueada, sem decisão e não arquivada, em que o
+// papel atuou) e vai em pendingReview {count, oldestAt, missions} —
+// antes, uma missão antiga sem decisão prendia o agente em
+// "aguardando revisão" para sempre, mesmo ocioso há dias. Falha
+// antiga idem: vira histórico (contadores/aba Falhas), não estado.
+// Contadores e listas usam a MESMA definição: falha = status
+// 'failed' (bloqueada é contada à parte) e a lista `missions` traz
+// todas as missões contadas, para card e abas nunca divergirem.
 const PHASE_ROLES = {
   inspect: ['arquiteto'],
   implement: ['dados', 'plataforma', 'frontend', 'generalista', 'documentacao'],
@@ -199,6 +206,13 @@ export function missionRoles(mission) {
   return MODE_ROLES[mission.teamMode || 'full'] || MODE_ROLES.full;
 }
 
+export function isPendingReview(m) {
+  return ['completed', 'blocked'].includes(m.status)
+    && !m.archivedAt
+    && !m.review
+    && !(m.publish && m.publish.status && m.publish.status !== 'publish-failed');
+}
+
 export function deriveAgentStatus(types, missions) {
   const sorted = [...missions].sort((a, b) =>
     String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
@@ -206,27 +220,35 @@ export function deriveAgentStatus(types, missions) {
     const mine = sorted.filter((m) => missionRoles(m).includes(type.id));
     const running = mine.find((m) => m.status === 'running'
       && (m.agentTypeId === type.id || (PHASE_ROLES[m.phase] || []).includes(type.id)));
-    const awaiting = mine.find((m) => ['completed', 'blocked'].includes(m.status)
-      && !m.review && !(m.publish && m.publish.status && m.publish.status !== 'publish-failed'));
+    const pending = mine.filter(isPendingReview);
     const last = mine[0] || null;
     let state = 'idle';
     if (!type.active) state = 'disabled';
     else if (running) state = 'running';
-    else if (awaiting) state = 'awaiting_review';
-    else if (last && last.status === 'failed') state = 'failed';
     const brief = (m) => (m ? {
       id: m.id, mission: m.mission, status: m.status, phase: m.phase || null,
       repo_url: m.repo_url, createdAt: m.createdAt, startedAt: m.startedAt || null,
       finishedAt: m.finishedAt || null, updatedAt: m.updatedAt || null,
+      archivedAt: m.archivedAt || null,
       error: m.error ? String(m.error).slice(0, 500) : null,
       review: m.review ? { decision: m.review.decision || null } : null,
+      publishStatus: m.publish?.status || null,
+      pendingReview: isPendingReview(m),
       teamMode: m.teamMode || null,
     } : null);
+    const pendingDates = pending
+      .map((m) => m.finishedAt || m.updatedAt || m.createdAt)
+      .filter(Boolean).sort();
     return {
       ...type,
       effectiveTools: effectiveTools(type),
       state,
-      currentMission: brief(running || awaiting || null),
+      currentMission: brief(running || null),
+      pendingReview: {
+        count: pending.length,
+        oldestAt: pendingDates[0] || null,
+        missions: pending.map(brief),
+      },
       lastMission: brief(last),
       lastActivityAt: last ? (last.finishedAt || last.updatedAt || last.createdAt || null) : null,
       missionsTotal: mine.length,
@@ -234,7 +256,10 @@ export function deriveAgentStatus(types, missions) {
       missionsCompleted: mine.filter((m) => m.status === 'completed').length,
       missionsBlocked: mine.filter((m) => m.status === 'blocked').length,
       missionsRunning: mine.filter((m) => m.status === 'running').length,
-      missions: mine.slice(0, 20).map(brief),
+      // Lista completa das missões contadas acima (sem corte): é dela
+      // que as abas Missões/Falhas/Acurácia derivam, então os números
+      // do card e das abas são sempre os mesmos.
+      missions: mine.map(brief),
     };
   });
 }
