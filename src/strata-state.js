@@ -37,7 +37,8 @@ export const OPERATOR_DEFAULT_PERMISSIONS = [
 ];
 export const API_SCOPES = ['missions:create', 'missions:read', 'agents:read', 'missions:approve'];
 
-const READ_TOOLS = ['list_files', 'read_file', 'git'];
+// git é ferramenta de escrita/operação: nunca só com repo:read.
+const READ_TOOLS = ['list_files', 'read_file'];
 const WRITE_TOOLS = ['write_file', 'edit_file', 'exec', 'git'];
 
 // Tipos padrão do time (seed por workspace). São editáveis e podem ser
@@ -50,7 +51,7 @@ export function seedAgentTypes(now = new Date().toISOString()) {
     createdAt: now, updatedAt: now, createdBy: 'sistema',
   });
   const allTools = [...AGENT_TOOLS];
-  const readTools = ['list_files', 'read_file', 'git'];
+  const readTools = ['list_files', 'read_file'];
   return [
     base('arquiteto', 'Arquiteto', 'arquitetura e planejamento',
       'Planeje antes de implementar: leia o repositório, divida em trilhas concretas com critério de pronto e não altere código fora do plano.',

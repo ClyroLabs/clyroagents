@@ -50,6 +50,7 @@ import {
 } from './src/strata-state.js';
 import { resolvePanelUser } from './src/panel-auth.js';
 import { validateCopilotBrief, suggestPersona } from './src/copilot.js';
+import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
 
 const VERSION = '2.0.0';
 
@@ -250,14 +251,12 @@ function requirePerm(actor, perm, label) {
   throw e;
 }
 
-// Escopo de workspace das missões: missão com org só aparece para a
-// própria org; missão legada (sem org) só para a chave legada e para
-// Master do painel — operador de outro tenant não vê o legado.
+// Escopo de workspace das missões (src/mission-visibility.js): missão
+// legada sem orgId só para chave legada e Master da org legada/Clyro.
 function missionVisible(actor, record) {
-  if (!record) return false;
-  if (actor.type === 'team-key') return true;
-  if (record.orgId) return record.orgId === actor.orgId;
-  return actor.type === 'panel' && actor.role === 'master';
+  return missionVisibleFor(actor, record, {
+    orgId: config.legacyOrgId, ownerEmails: config.legacyOwnerEmails,
+  });
 }
 
 function visibleMissions(actor, includeArchived = false) {

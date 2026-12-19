@@ -55,11 +55,16 @@ export function validatePersonaSuggestion(raw, grantablePermissions) {
   // Leitura do repo é o mínimo para qualquer agente útil; só entra se o
   // solicitante pode conceder.
   if (!permissions.length && grantable.has('repo:read')) permissions.push('repo:read');
-  const tools = [...new Set(
+  const declaredTools = [...new Set(
     (Array.isArray(raw.tools) ? raw.tools : [])
       .map((t) => String(t).trim())
       .filter((t) => AGENT_TOOLS.includes(t)),
   )];
+  // Privilégio mínimo de verdade: ferramenta sugerida só fica se as
+  // permissões da persona a sustentam. Persona sem repo:write não
+  // recebe write_file/edit_file/exec/git; sem repo nenhum, nenhuma
+  // ferramenta de repo (ex.: atendimento só com messages:send).
+  const tools = effectiveTools({ tools: declaredTools, permissions });
   const skills = [...new Set(
     (Array.isArray(raw.skills) ? raw.skills : [])
       .map((s) => String(s).trim().slice(0, 80))
@@ -72,7 +77,7 @@ export function validatePersonaSuggestion(raw, grantablePermissions) {
     instructions: String(raw.instructions || '').trim().slice(0, 8000),
     provider: COPILOT_PROVIDERS.includes(provider) ? provider : '',
     model: String(raw.model || '').trim().slice(0, 200),
-    tools: tools.length ? tools : [...AGENT_TOOLS],
+    tools, // sem ferramenta coerente, lista vazia — nunca todas
     permissions,
   };
   // Mesma validação do CRUD: o que o copiloto sugere passa pela mesma
@@ -94,7 +99,7 @@ export async function suggestPersona({ llm, brief, grantablePermissions }) {
     '{"name":"nome curto da persona","role":"papel em uma frase","instructions":"instruções de sistema detalhadas em pt-BR (como o agente deve agir, limites, critério de pronto)","skills":["habilidade 1","habilidade 2"],"tools":["list_files","read_file"],"permissions":["repo:read"],"provider":"","model":"","rationale":"por que estas permissões são o mínimo necessário"}',
     `Ferramentas permitidas (só estas): ${AGENT_TOOLS.join(', ')}.`,
     `Permissões permitidas (só estas, e só as que você pode conceder): ${grantablePermissions.join(', ') || 'nenhuma'}.`,
-    'PRIVILÉGIO MÍNIMO: peça só o necessário para o objetivo. Agente que só analisa/revisa recebe repo:read e ferramentas de leitura. repo:write só se ele precisa alterar código. supabase/deploy/messages:send só com justificativa explícita no objetivo.',
+    'PRIVILÉGIO MÍNIMO: peça só o necessário para o objetivo. Agente que só analisa/revisa recebe repo:read e ferramentas de leitura (list_files, read_file). write_file/edit_file/exec/git EXIGEM repo:write e só entram se ele precisa alterar código. Persona de atendimento/comunicação sem trabalho em repositório NÃO recebe ferramenta de repo nem repo:read/repo:write — só messages:send se o objetivo pedir. supabase/deploy só com justificativa explícita no objetivo.',
     'provider/model: sugira só se houver motivo claro (ex.: modelo forte para raciocínio); senão deixe vazio para usar o padrão da plataforma. Nunca invente chave de API.',
     'As instruções devem proibir ler .env, expor segredos e agir fora do escopo da missão.',
   ].join('\n');

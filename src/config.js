@@ -134,6 +134,11 @@ export function loadConfig(env = process.env) {
     host: env.HOST || '0.0.0.0',
     llm,
     teamApiKey: env.TEAM_API_KEY || '',
+    // Organização legada (missões sem orgId, pré multi-tenant): só o
+    // Master dela — ou o dono legado por e-mail — vê essas missões.
+    legacyOrgId: env.LEGACY_ORG_ID || '',
+    legacyOwnerEmails: (env.LEGACY_OWNER_EMAILS || 'brunomarsicano@clyrolabs.tech')
+      .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
     // Persistência das missões no Supabase do painel (opcional, recomendado):
     // sem isso a lista vive só no disco temporário do Render e some em
     // reinício/deploy. SUPABASE_SERVICE_KEY é a service_role do projeto
