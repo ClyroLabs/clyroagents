@@ -218,6 +218,9 @@ export function deriveAgentStatus(types, missions) {
       id: m.id, mission: m.mission, status: m.status, phase: m.phase || null,
       repo_url: m.repo_url, createdAt: m.createdAt, startedAt: m.startedAt || null,
       finishedAt: m.finishedAt || null, updatedAt: m.updatedAt || null,
+      error: m.error ? String(m.error).slice(0, 500) : null,
+      review: m.review ? { decision: m.review.decision || null } : null,
+      teamMode: m.teamMode || null,
     } : null);
     return {
       ...type,
@@ -229,6 +232,9 @@ export function deriveAgentStatus(types, missions) {
       missionsTotal: mine.length,
       missionsFailed: mine.filter((m) => m.status === 'failed').length,
       missionsCompleted: mine.filter((m) => m.status === 'completed').length,
+      missionsBlocked: mine.filter((m) => m.status === 'blocked').length,
+      missionsRunning: mine.filter((m) => m.status === 'running').length,
+      missions: mine.slice(0, 20).map(brief),
     };
   });
 }
