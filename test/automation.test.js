@@ -83,3 +83,44 @@ test('arquivamento: publicada arquiva; pendente antiga sem decisão não some', 
   const decided = base({ finishedAt: '2026-12-01T11:00:00Z', review: { decision: 'rejected' } });
   assert.equal(shouldAutoArchive(decided, rules, now), true);
 });
+
+import { classifyMission, deployDecision } from '../src/automation.js';
+
+test('categoria: ferramenta front/back deploya; geral só publica', () => {
+  const tool = base({ mission: 'Construir dashboard de agentes', report: { files_changed: ['src/App.tsx'], verification: { passed: true } } });
+  const d = evaluateMission(tool, { rules, missions: [tool], now });
+  assert.equal(d.action, 'publish');
+  assert.equal(d.category, 'ferramenta');
+  assert.equal(d.deploy, true);
+  assert.equal(d.deployTarget, 'vercel');
+  const doc = base({ mission: 'Atualizar o documento de regras', report: { files_changed: ['docs/regras.md'], verification: { passed: true } } });
+  const g = evaluateMission(doc, { rules, missions: [doc], now });
+  assert.equal(g.action, 'publish');
+  assert.equal(g.category, 'geral');
+  assert.equal(g.deploy, false);
+  assert.equal(g.deployTarget, 'none');
+});
+
+test('categoria: treinamento QuantumX deploya no destino configurado', () => {
+  const q = base({
+    mission: 'QuantumX: treinamento com benchmark honesto',
+    repo_url: 'https://github.com/ClyroLabs/quantumx',
+    report: { files_changed: ['benchmark/RESULTADOS.md', 'benchmark/train.py'], verification: { passed: true } },
+  });
+  assert.equal(classifyMission(q).category, 'treinamento-quantumx');
+  const d = evaluateMission(q, { rules: { ...rules, deployTarget: 'render' }, missions: [q], now });
+  assert.equal(d.deploy, true);
+  assert.equal(d.deployTarget, 'render');
+  // Desligar nas regras volta a só publicar.
+  const off = deployDecision(q, { ...rules, autoDeployTrainingMissions: false });
+  assert.equal(off.deploy, false);
+  assert.equal(off.deployTarget, 'none');
+});
+
+test('regras de deploy: valida booleanos e destino render', () => {
+  const r = validateAutomationRules({ deployTarget: 'render', autoDeployToolMissions: false });
+  assert.equal(r.deployTarget, 'render');
+  assert.equal(r.autoDeployToolMissions, false);
+  assert.equal(r.autoDeployTrainingMissions, true);
+  assert.throws(() => validateAutomationRules({ autoDeployTrainingMissions: 'sim' }));
+});

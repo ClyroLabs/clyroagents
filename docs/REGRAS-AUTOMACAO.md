@@ -9,19 +9,30 @@ e na auditoria do workspace, com o motivo.
 
 ## O que a automação faz sozinha
 
-1. **Revisão e publicação automática.** Missão concluída, com a verificação
-   do Revisor/QA aprovada e dentro dos critérios de escopo/segurança, é
-   aprovada, publicada (push no GitHub + deploy no destino configurado) e
-   arquivada — sem clique.
-2. **Redisparo com motivo.** Missão falhada ou reprovada na verificação,
+1. **Revisão e publicação automática.** Missão concluída com sucesso, com
+   a verificação do Revisor/QA aprovada e dentro dos critérios de
+   escopo/segurança, é aprovada, publicada (push no GitHub) e arquivada —
+   sem clique. É o padrão para toda missão.
+2. **Deploy automático de ferramenta e treinamento.** Missão ligada à
+   construção de ferramenta (front/back) ou a treinamento QuantumX,
+   além de publicar, deploya automaticamente no destino configurado do
+   projeto (Vercel ou Render, conforme a regra `deployTarget`; no Render,
+   o serviço vem do mapa `RENDER_SERVICES`). No QuantumX, publicam-se os
+   resultados/relatório do treinamento e deploya-se o artefato publicável.
+   A categoria é detectada pela missão/repo/arquivos alterados, com os
+   sinais registrados na decisão auditada, e pode ser desligada por
+   categoria no painel. Missão de outra categoria publica sem deploy.
+   Falha ou impossibilidade de deploy (sem token/serviço mapeado) vai
+   para a fila de atenção com o motivo — sem loop de redisparo.
+3. **Redisparo com motivo.** Missão falhada ou reprovada na verificação,
    sem gargalo humano, é redisparada com o motivo da reprovação no texto,
    para o time corrigir sem repetir o erro. A missão original é arquivada
    e aponta para a nova tentativa. Como as chaves de LLM do cliente nunca
    são persistidas, o redisparo usa o motor da plataforma.
-3. **Arquivamento automático.** Publicada/rejeitada arquiva na hora;
+4. **Arquivamento automático.** Publicada/rejeitada arquiva na hora;
    encerrada já decidida ou escalada sai da lista após o prazo configurado
    (padrão: 7 dias). Missão pendente de decisão nunca some sozinha.
-4. **Corte anti-desperdício.** No máximo **2 tentativas por missão por
+5. **Corte anti-desperdício.** No máximo **2 tentativas por missão por
    dia** (configurável). Estourou, a automação aborta, marca como pendente
    de revisão humana e para de gastar tokens. Orçamento de tokens por
    missão e por dia também é configurável: estourou, não redispara, não

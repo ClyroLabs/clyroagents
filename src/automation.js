@@ -15,7 +15,13 @@ export const DEFAULT_AUTOMATION_RULES = {
   // Revisão automática: missão concluída + verificação do Revisor/QA
   // aprovada + critérios de escopo/segurança → aprova, publica e arquiva.
   autoApprovePublish: true,
-  deployTarget: 'vercel', // vercel | none
+  // Regra do Bruno (19/12/2026): concluída com sucesso publica sozinha;
+  // construção de ferramenta (front/back) e treinamento QuantumX também
+  // deployam automaticamente no destino configurado. Demais categorias
+  // publicam no GitHub sem deploy.
+  autoDeployToolMissions: true,
+  autoDeployTrainingMissions: true,
+  deployTarget: 'vercel', // vercel | render | none (destino quando há deploy)
   // Reprovada/falhada sem gargalo humano → redispara com o motivo,
   // respeitando o limite anti-desperdício.
   autoRetry: true,
@@ -36,7 +42,8 @@ export const DEFAULT_AUTOMATION_RULES = {
 };
 
 const BOOL_KEYS = ['enabled', 'autoApprovePublish', 'autoRetry', 'autoArchive',
-  'requireVerification', 'notifyEscalations'];
+  'requireVerification', 'notifyEscalations',
+  'autoDeployToolMissions', 'autoDeployTrainingMissions'];
 const NUM_LIMITS = {
   maxAttemptsPerDay: [1, 10],
   archiveAfterDays: [1, 365],
@@ -69,8 +76,8 @@ export function validateAutomationRules(input, current = DEFAULT_AUTOMATION_RULE
     }
   }
   if (input.deployTarget !== undefined) {
-    if (!['vercel', 'none'].includes(input.deployTarget)) {
-      throw new Error('Regra deployTarget deve ser "vercel" ou "none".');
+    if (!['vercel', 'render', 'none'].includes(input.deployTarget)) {
+      throw new Error('Regra deployTarget deve ser "vercel", "render" ou "none".');
     }
     out.deployTarget = input.deployTarget;
   }
@@ -118,6 +125,51 @@ function diffLines(record) {
   return record.patch.split('\n')
     .filter((l) => (l.startsWith('+') || l.startsWith('-'))
       && !l.startsWith('+++') && !l.startsWith('---')).length;
+}
+
+
+// Categoria da missão (auditável: devolve os sinais que decidiram).
+// treinamento-quantumx: repo/missão de QuantumX, CQLM, benchmark/treino.
+// ferramenta: construção front/back (arquivos de código de app/API ou
+// missão de construir ferramenta/dashboard/painel/app). Resto: geral
+// (publica sem deploy). Só documentação nunca vira ferramenta.
+const TRAINING_SIGNAL = /quantumx|cqlm|treinamento|benchmark|treinar|modelo qu[aâ]ntico/i;
+const TOOL_MISSION = /\b(construir|criar|implementar|desenvolver|ferramenta|dashboard|painel|aplicativo|app|frontend|front-end|backend|back-end|api|interface|site|landing|plataforma|sistema)\b/i;
+const TOOL_FILE = /\.(tsx?|jsx?|vue|svelte|css|scss|html|py|go|rs|java|rb|php)$/i;
+const TOOL_PATH = /(^|\/)(src|app|components|pages|api|server|backend|frontend|public)\//i;
+const DOC_FILE = /\.(md|txt|pdf|docx?)$/i;
+
+export function classifyMission(record) {
+  const files = (record?.report?.files_changed || record?.checkpointFiles || []).map(String);
+  const text = `${record?.mission || ''} ${record?.repo_url || ''}`;
+  const signals = [];
+  if (TRAINING_SIGNAL.test(text)) signals.push('missão/repo de QuantumX/treinamento');
+  const trainingFiles = files.filter((f) => TRAINING_SIGNAL.test(f));
+  if (trainingFiles.length) signals.push(`arquivos de treinamento: ${trainingFiles.slice(0, 3).join(', ')}`);
+  if (signals.length) return { category: 'treinamento-quantumx', signals };
+  const codeFiles = files.filter((f) => !DOC_FILE.test(f) && (TOOL_FILE.test(f) || TOOL_PATH.test(f)));
+  if (codeFiles.length) signals.push(`arquivos front/back: ${codeFiles.slice(0, 3).join(', ')}`);
+  if (TOOL_MISSION.test(record?.mission || '') && codeFiles.length) {
+    signals.push('missão de construção de ferramenta');
+  }
+  if (codeFiles.length) return { category: 'ferramenta', signals };
+  return { category: 'geral', signals: ['sem sinal de ferramenta front/back nem de treinamento'] };
+}
+
+// Deploy automático cabe? Só ferramenta/treinamento, conforme as regras.
+export function deployDecision(record, rules) {
+  const r = { ...DEFAULT_AUTOMATION_RULES, ...(rules || {}) };
+  const { category, signals } = classifyMission(record);
+  const wanted = (category === 'ferramenta' && r.autoDeployToolMissions)
+    || (category === 'treinamento-quantumx' && r.autoDeployTrainingMissions);
+  const deploy = Boolean(wanted && r.deployTarget !== 'none');
+  return {
+    category, signals, deploy,
+    deployTarget: deploy ? r.deployTarget : 'none',
+    reason: deploy
+      ? `Categoria ${category} (${signals.join('; ')}): publicar e deployar automaticamente em ${r.deployTarget}.`
+      : `Categoria ${category} (${signals.join('; ')}): publicar automaticamente, sem deploy.`,
+  };
 }
 
 // Avalia uma missão encerrada e devolve a decisão automática.
@@ -230,9 +282,12 @@ export function evaluateMission(record, { rules, missions = [], now = new Date()
   if (overMissionBudget || overDayBudget) {
     return escalate('orcamento', 'Orçamento de tokens estourado nesta missão/dia: publicação automática pausada para revisão humana.');
   }
+  const dd = deployDecision(record, r);
+  check('categoria/deploy', true, dd.reason);
   return {
     action: 'publish',
-    reasons: ['Verificação aprovada e todos os critérios de escopo/segurança atendidos: aprovar, publicar e arquivar automaticamente.'],
+    category: dd.category, deploy: dd.deploy, deployTarget: dd.deployTarget,
+    reasons: ['Missão concluída com sucesso, verificação aprovada e critérios de escopo/segurança atendidos: aprovar, publicar e arquivar automaticamente.', dd.reason],
     checks, attempts, tokens, dayTokens,
   };
 }

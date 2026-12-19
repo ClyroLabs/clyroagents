@@ -1,6 +1,9 @@
-// Publicação após aprovação do Bruno no painel:
+// Publicação após aprovação (humana no painel ou automática pela regra
+// do Bruno de 19/12/2026: concluída com sucesso publica; ferramenta
+// front/back e treinamento QuantumX também deployam):
 //   1) push dos commits da missão para a branch no GitHub (GIT_PUSH_TOKEN);
-//   2) deploy de produção no Vercel a partir desse commit (VERCEL_TOKEN).
+//   2) deploy de produção no destino configurado: Vercel (VERCEL_TOKEN)
+//      ou Render (RENDER_API_KEY + RENDER_SERVICES repo→serviceId).
 // Os agentes nunca fazem push/deploy sozinhos — só este módulo, e só
 // quando a missão concluída é aprovada (POST /missions/:id/approve).
 // Tokens vêm de variáveis de ambiente e nunca aparecem em logs/respostas.
@@ -208,6 +211,33 @@ async function deployVercel(git, config, fetchImpl = fetch) {
   return out;
 }
 
+
+export function renderServiceFor(config, owner, repo) {
+  const map = config.publish?.renderServices || {};
+  return map[`${owner}/${repo}`] || map[repo] || null;
+}
+
+async function deployRender(git, config, fetchImpl = fetch) {
+  const token = config.publish?.renderApiKey || '';
+  if (!token) {
+    return { status: 'skipped', reason: 'RENDER_API_KEY não configurada no Render — push feito, deploy não disparado.' };
+  }
+  const serviceId = renderServiceFor(config, git.owner, git.repo);
+  if (!serviceId) {
+    return { status: 'skipped', reason: `Nenhum serviço Render mapeado para ${git.owner}/${git.repo} em RENDER_SERVICES; push feito, deploy não disparado.` };
+  }
+  const res = await fetchImpl(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clearCache: 'do_not_clear' }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    return { status: 'failed', serviceId, reason: sanitize(data?.message || `HTTP ${res.status}`, [token]) };
+  }
+  return { status: 'created', serviceId, deploymentId: data?.id || null, readyState: data?.status || null };
+}
+
 // Aprova e publica. Idempotente: missão já publicada devolve o registro
 // da publicação sem repetir push/deploy.
 // Há algo para publicar? Sem commits novos e sem alterações pendentes
@@ -225,7 +255,7 @@ export async function hasPublishableChanges(record) {
   }
 }
 
-export async function approveAndPublish(store, config, id, { fetchImpl, deployTarget = 'vercel' } = {}) {
+export async function approveAndPublish(store, config, id, { fetchImpl, deployTarget = 'vercel', requireDeploy = false } = {}) {
   const record = store.get(id);
   if (!record) throw Object.assign(new Error('Missão não encontrada.'), { status: 404 });
   if (record.publish?.status === 'approved-no-changes') return record.publish;
@@ -243,7 +273,7 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
       { status: 409 },
     );
   }
-  const target = ['vercel', 'none', 'lovable'].includes(deployTarget) ? deployTarget : 'vercel';
+  const target = ['vercel', 'render', 'none', 'lovable'].includes(deployTarget) ? deployTarget : 'vercel';
   if (!(await hasPublishableChanges(record))) {
     const publish = {
       status: 'approved-no-changes',
@@ -266,16 +296,22 @@ export async function approveAndPublish(store, config, id, { fetchImpl, deployTa
       review: { decision: 'approved', at: new Date().toISOString() },
     });
   }
-  const vercel = target === 'vercel'
-    ? await deployVercel(git, config, fetchImpl).catch((err) => ({
+  const deployFn = target === 'vercel' ? deployVercel
+    : target === 'render' ? deployRender : null;
+  const vercel = deployFn
+    ? await deployFn(git, config, fetchImpl).catch((err) => ({
         status: 'failed',
-        reason: sanitize(err.message, [config.publish?.vercelToken || '']),
+        reason: sanitize(err.message, [config.publish?.vercelToken || '', config.publish?.renderApiKey || '']),
       }))
     : { status: 'skipped', reason: target === 'lovable'
         ? 'Destino de deploy: Lovable (publicado pelo painel com a chave do Lovable).'
-        : 'Destino de deploy: só GitHub, sem deploy.' };
+        : 'Destino de deploy: só GitHub, sem deploy (categoria sem deploy automático).' };
+  // Deploy obrigatório (ferramenta/treinamento): falhou ou foi pulado por
+  // falta de configuração = publish-failed → fila de atenção, sem loop.
+  const deployFailed = vercel.status === 'failed'
+    || (requireDeploy && deployFn && vercel.status === 'skipped');
   const publish = {
-    status: vercel.status === 'failed' ? 'publish-failed' : 'published',
+    status: deployFailed ? 'publish-failed' : 'published',
     approvedAt: new Date().toISOString(),
     deployTarget: target,
     git,

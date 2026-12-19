@@ -1,5 +1,5 @@
 {
-  "description": "Time agêntico da Clyro Labs como serviço standalone (Arquiteto → 3 engenheiros em paralelo → Revisor/QA → relatório), deployável no Render.",
+  "description": "Time ag\u00eantico da Clyro Labs como servi\u00e7o standalone (Arquiteto \u2192 3 engenheiros em paralelo \u2192 Revisor/QA \u2192 relat\u00f3rio), deploy\u00e1vel no Render.",
   "engines": {
     "node": ">=20"
   },
@@ -12,5 +12,5 @@
     "test": "node --test test/guardrails.test.js test/config-agent.test.js test/notify.test.js test/publish.test.js test/missions-store.test.js test/llm-override.test.js test/fallback-references.test.js test/team-modes.test.js test/monitoring-usage.test.js test/integrations-status.test.js test/effort-levels.test.js test/project-memory.test.js test/clone-private.test.js test/llm-rate-limit.test.js test/cancel-mission.test.js test/archive-mission.test.js test/python-env.test.js test/strata-state.test.js test/mission-visibility.test.js test/automation.test.js"
   },
   "type": "module",
-  "version": "2.1.0"
+  "version": "2.2.0"
 }

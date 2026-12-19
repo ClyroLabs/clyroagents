@@ -54,7 +54,7 @@ import { evaluateMission, shouldAutoArchive, tokensToday } from './src/automatio
 import { notifyEscalation } from './src/notify.js';
 import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 
 let config;
 try {
@@ -108,6 +108,8 @@ async function runAutomation(record, { manual = false } = {}) {
     action: decision.action, at: new Date().toISOString(),
     reasons: decision.reasons, checks: decision.checks || [],
     attempts: decision.attempts ?? null, manual,
+    category: decision.category || null,
+    deploy: decision.deploy ?? null, deployTarget: decision.deployTarget || null,
   };
   const audit = (detail) => {
     state.audit(orgId, automationActor, `automation.${decision.action}`, record.id, detail);
@@ -123,17 +125,22 @@ async function runAutomation(record, { manual = false } = {}) {
   }
   if (decision.action === 'publish') {
     try {
+      // Concluída com sucesso publica sozinha; ferramenta front/back e
+      // treinamento QuantumX deployam no destino configurado (regra do
+      // Bruno, 19/12/2026). Categoria e sinais ficam na decisão auditada.
       const publish = await approveAndPublish(store, config, record.id,
-        { deployTarget: rules.deployTarget });
-      if (publish.status === 'publish-failed') throw new Error('Deploy falhou na publicação automática.');
+        { deployTarget: decision.deployTarget || 'none', requireDeploy: Boolean(decision.deploy) });
+      if (publish.status === 'publish-failed') {
+        throw new Error(`Deploy automático (${decision.deployTarget}) não concluiu: ${publish.vercel?.reason || 'sem detalhe'}. Publicado no GitHub; deploy pendente de atenção humana, sem redisparo em loop.`);
+      }
       await store.update(record.id, {
         automation: { ...(record.automation || {}), decision: stamp, escalation: null },
         ...(rules.autoArchive ? { archivedAt: new Date().toISOString() } : {}),
       });
-      audit(`Publicada automaticamente (${publish.status}) e ${rules.autoArchive ? 'arquivada' : 'aguardando arquivamento'}.`);
+      audit(`Publicada automaticamente (${publish.status}, categoria ${decision.category || 'geral'}${decision.deploy ? `, deploy ${decision.deployTarget}: ${publish.vercel?.status || ''}` : ', sem deploy'}) e ${rules.autoArchive ? 'arquivada' : 'aguardando arquivamento'}.`);
     } catch (err) {
       const escalation = {
-        category: 'publicacao', at: new Date().toISOString(),
+        category: decision.deploy ? 'deploy' : 'publicacao', at: new Date().toISOString(),
         reason: `Publicação automática falhou: ${err.message}`,
       };
       await store.update(record.id, {

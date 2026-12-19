@@ -175,6 +175,11 @@ export function loadConfig(env = process.env) {
       // VERCEL_PROJECTS={"ClyroLabs/clyromed":"clyromed"}
       // Sem mapa, o projeto tem o mesmo nome do repositório.
       vercelProjects: parseJsonObject(env.VERCEL_PROJECTS),
+      // Deploy automático no Render (missões de ferramenta/treinamento
+      // quando deployTarget=render): RENDER_API_KEY + mapa repo→serviceId
+      // RENDER_SERVICES={"ClyroLabs/clyroagents":"srv-..."}.
+      renderApiKey: env.RENDER_API_KEY || '',
+      renderServices: parseJsonObject(env.RENDER_SERVICES),
     },
   };
 }
