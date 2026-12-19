@@ -51,10 +51,10 @@ import {
 import { resolvePanelUser } from './src/panel-auth.js';
 import { validateCopilotBrief, suggestPersona } from './src/copilot.js';
 import { evaluateMission, shouldAutoArchive, tokensToday } from './src/automation.js';
-import { notifyEscalation } from './src/notify.js';
+import { notifyEscalation, notifyOwnerWhatsApp } from './src/notify.js';
 import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
 
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 
 let config;
 try {
@@ -670,6 +670,26 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/integrations/status') {
       return sendJson(req, res, 200, buildIntegrationsStatus(config));
+    }
+
+    // Aviso WhatsApp ao dono (aprovação de disparo AI Sales etc.):
+    // só Master do painel ou chave legada do time; destino é sempre o
+    // número configurado no servidor, nunca um número do corpo.
+    if (req.method === 'POST' && url.pathname === '/notify/whatsapp') {
+      if (!(actor.type === 'team-key' || (actor.type === 'panel' && actor.role === 'master'))) {
+        throw Object.assign(new Error('Só o Master ou a chave do time pode pedir aviso no WhatsApp.'), { status: 403 });
+      }
+      let body = {};
+      try { body = await readBody(req); } catch { /* corpo opcional */ }
+      const result = await notifyOwnerWhatsApp(config, {
+        title: String(body.title || '').slice(0, 200),
+        summary: String(body.summary || '').slice(0, 500),
+        text: String(body.text || '').slice(0, 4000),
+      });
+      state.audit(actor.orgId, actor, 'notify.whatsapp', null,
+        `sent=${result.sent}${result.reason ? ' reason=' + result.reason : ''}`);
+      state.saveSoon();
+      return sendJson(req, res, result.sent ? 200 : 502, result);
     }
 
 

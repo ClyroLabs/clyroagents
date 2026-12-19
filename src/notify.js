@@ -148,3 +148,41 @@ export async function notifyEscalation(config, record, escalation, fetchImpl = f
     return { sent: false, reason: 'rede' };
   }
 }
+
+// Aviso genérico ao dono (ex.: aprovação de disparo do AI Sales).
+// Com template aprovado, {{1}}=título e {{2}}=resumo; sem template, texto livre.
+export async function notifyOwnerWhatsApp(config, { title, summary, text } = {}, fetchImpl = fetch) {
+  const notify = config?.notify;
+  if (!notifyEnabled(notify)) return { sent: false, reason: 'desativado' };
+  try {
+    const payload = notify.whatsappTemplate
+      ? {
+          messaging_product: 'whatsapp', to: notify.whatsappTo, type: 'template',
+          template: {
+            name: notify.whatsappTemplate,
+            language: { code: notify.whatsappTemplateLang || 'pt_BR' },
+            components: [{ type: 'body', parameters: [
+              { type: 'text', text: excerpt(title || 'aviso', 120) },
+              { type: 'text', text: excerpt(summary || text || '', 120) },
+            ] }],
+          },
+        }
+      : {
+          messaging_product: 'whatsapp', to: notify.whatsappTo, type: 'text',
+          text: { body: String(text || `${title || ''}\n${summary || ''}`).slice(0, 4000) },
+        };
+    const res = await fetchImpl(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${notify.whatsappPhoneNumberId}/messages`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${notify.whatsappToken}` },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { sent: false, reason: `http-${res.status}` };
+    return { sent: true, wamid: data?.messages?.[0]?.id || '' };
+  } catch {
+    return { sent: false, reason: 'rede' };
+  }
+}
