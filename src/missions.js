@@ -17,6 +17,7 @@ import { aggregateUsage, emptyUsage, addUsage } from './usage.js';
 import { detectAnomalies } from './monitoring.js';
 import { extractLearnings, containsSecret, MEMORY_TYPE_LABELS } from './memory.js';
 import { parseGithubRepo, sanitize } from './publish.js';
+import { logger, errorLog } from './observability.js';
 
 export { resolveTeamMode, resolveEffortLevel };
 
@@ -51,6 +52,7 @@ export class MissionStore {
     this.missions = new Map();
     this.supabase = supabase && supabase.url && supabase.serviceKey ? supabase : null;
     this.fetchImpl = fetchImpl;
+    this.loaded = false;
   }
 
   supabaseHeaders(extra = {}) {
@@ -83,12 +85,12 @@ export class MissionStore {
               this.missions.set(row.record.id, row.record);
             }
           }
-          console.log(`Missões restauradas do Supabase: ${this.missions.size}.`);
+          logger.info('missions.restored', { count: this.missions.size, source: 'supabase' });
         } else {
-          console.error(`Supabase panel_missions: HTTP ${res.status} ao restaurar missões.`);
+          errorLog.record('missions.restore_http_error', { status: res.status }); logger.error('missions.restore_http_error', { status: res.status });
         }
       } catch (err) {
-        console.error(`Supabase panel_missions inacessível ao restaurar: ${err.message}`);
+        errorLog.record('missions.restore_unreachable', { error: err.message }); logger.error('missions.restore_unreachable', { error: err.message });
       }
     }
     // Missão que estava na fila/rodando quando o serviço caiu não retoma:
@@ -109,6 +111,7 @@ export class MissionStore {
         if (hasWork && !m.report) m.report = { status: 'blocked', summary: m.error, report_text: m.error, files_changed: m.checkpointFiles || [] };
       }
     }
+    this.loaded = true;
   }
 
   async save(onlyId = null) {
@@ -130,9 +133,9 @@ export class MissionStore {
               body: JSON.stringify([{ id: record.id, record, updated_at: record.updatedAt || new Date().toISOString() }]),
             });
             if (res.ok) break;
-            console.error(`Supabase panel_missions: HTTP ${res.status} ao salvar ${record.id} (tentativa ${attempt}).`);
+            errorLog.record('missions.save_http_error', { missionId: record.id, status: res.status, attempt }); logger.error('missions.save_http_error', { missionId: record.id, status: res.status, attempt });
           } catch (err) {
-            console.error(`Supabase panel_missions inacessível ao salvar ${record.id}: ${err.message}`);
+            errorLog.record('missions.save_unreachable', { missionId: record.id, error: err.message }); logger.error('missions.save_unreachable', { missionId: record.id, error: err.message });
           }
           if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
         }
@@ -284,9 +287,9 @@ export class MissionStore {
           `${this.supabase.url}/rest/v1/panel_missions?id=eq.${encodeURIComponent(id)}`,
           { method: 'DELETE', headers: this.supabaseHeaders() },
         );
-        if (!res.ok) console.error(`Supabase panel_missions: HTTP ${res.status} ao apagar ${id}.`);
+        if (!res.ok) { errorLog.record('missions.delete_http_error', { missionId: id, status: res.status }); logger.error('missions.delete_http_error', { missionId: id, status: res.status }); }
       } catch (err) {
-        console.error(`Supabase panel_missions inacessível ao apagar ${id}: ${err.message}`);
+        errorLog.record('missions.delete_unreachable', { missionId: id, error: err.message }); logger.error('missions.delete_unreachable', { missionId: id, error: err.message });
       }
     }
     return id;
@@ -407,7 +410,10 @@ async function executeMission(store, config, id, llmEngines = null, references =
     const baseBranch = (await gitIn(record.workdir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     await store.update(id, { baseSha, baseBranch: baseBranch === 'HEAD' ? record.branch : baseBranch });
   } catch (err) {
-    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao clonar o repositório: ${err.message}`, secrets) });
+    const error = sanitizeSecrets(`Falha ao clonar o repositório: ${err.message}`, secrets);
+    errorLog.record('mission.failed', { missionId: id, phase: 'clone', error });
+    logger.error('mission.failed', { missionId: id, phase: 'clone', error });
+    await store.update(id, { status: 'failed', phase: 'clone', finishedAt: new Date().toISOString(), error });
     finishHooks();
     return;
   }
@@ -418,7 +424,10 @@ async function executeMission(store, config, id, llmEngines = null, references =
       refsMeta = await writeReferences(record.workdir, references);
       await store.update(id, { references: refsMeta });
     } catch (err) {
-      await store.update(id, { status: 'failed', phase: 'references', finishedAt: new Date().toISOString(), error: sanitizeSecrets(`Falha ao gravar arquivos de referência: ${err.message}`, secrets) });
+      const error = sanitizeSecrets(`Falha ao gravar arquivos de referência: ${err.message}`, secrets);
+      errorLog.record('mission.failed', { missionId: id, phase: 'references', error });
+      logger.error('mission.failed', { missionId: id, phase: 'references', error });
+      await store.update(id, { status: 'failed', phase: 'references', finishedAt: new Date().toISOString(), error });
       finishHooks();
       return;
     }
@@ -441,6 +450,8 @@ async function executeMission(store, config, id, llmEngines = null, references =
     deadlineAt: record.deadlineAt || null,
     workdir: record.workdir,
     maxSteps: config.maxAgentSteps,
+    missionTimeoutMs: config.missionTimeoutMs ?? 0,
+    execTimeoutMs: config.execTimeoutMs,
     rules: config.rulesOverride || undefined,
     commitChanges: (message) => commitIfChanged(record.workdir, message, config),
     onPhase: (phase) => {
@@ -454,6 +465,8 @@ async function executeMission(store, config, id, llmEngines = null, references =
   }).catch((err) => ({ status: 'failed', error: sanitizeSecrets(err.message, secrets) }));
 
   if (report.status === 'failed') {
+    errorLog.record('mission.failed', { missionId: id, phase: 'error', error: report.error });
+    logger.error('mission.failed', { missionId: id, phase: 'error', error: report.error });
     await store.update(id, { status: 'failed', phase: 'error', finishedAt: new Date().toISOString(), error: report.error, usage: aggregateUsage(usageTracker.byAgent, usageTracker.events) });
     finishHooks();
     return;

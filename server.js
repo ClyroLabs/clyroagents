@@ -1,7 +1,8 @@
 // Servidor HTTP do time agêntico da Clyro / Strata AI (Render).
 //
-// Painel (login Supabase validado no servidor via X-Panel-Token, ou
-// TEAM_API_KEY legada):
+// Painel (login Supabase validado no servidor via X-Panel-Token; a
+// TEAM_API_KEY legada tem escopo mínimo — só /notify/whatsapp e leitura
+// de missões legadas, ver src/team-key.js):
 //   GET  /health                   → { status, provider, model, version }
 //   GET  /me                       → ator, workspace, papel e permissões
 //   GET  /integrations/status      → integrações do servidor (sem segredos)
@@ -28,7 +29,8 @@
 //   Webhook de conclusão opcional, assinado HMAC-SHA256.
 //
 // Permissão negada barra aqui no servidor (403), não só esconde botão.
-// Sem TEAM_API_KEY e sem login o serviço fica aberto (só desenvolvimento).
+// Sem credencial = 401. Modo aberto de desenvolvimento só com
+// ALLOW_OPEN_DEV=true explícito (nunca em produção).
 
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -53,8 +55,11 @@ import { validateCopilotBrief, suggestPersona } from './src/copilot.js';
 import { evaluateMission, shouldAutoArchive, tokensToday } from './src/automation.js';
 import { notifyEscalation, notifyOwnerWhatsApp } from './src/notify.js';
 import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
+import { teamKeyActor, openDevActor, actorHasPermission } from './src/team-key.js';
+import { logger, errorLog, healthSummary } from './src/observability.js';
 
-const VERSION = '2.2.1';
+const VERSION = '2.3.0';
+const STARTED_AT_MS = Date.now();
 
 let config;
 try {
@@ -85,7 +90,7 @@ function missionExtras(record) {
     onFinished: async (finished) => {
       await deliverWebhook(finished).catch(() => {});
       await runAutomation(finished).catch((err) =>
-        console.error(`Automação da missão ${finished?.id}: ${err.message}`));
+        logger.error('automation.failed', { missionId: finished?.id, error: err.message }));
     },
   };
 }
@@ -208,7 +213,7 @@ automationSweep().catch(() => {});
 // Missões na fila sobrevivem ao reinício: re-enfileira com o motor da
 // plataforma (chaves do cliente não são persistidas, por segurança).
 for (const m of store.list(true).filter((x) => x.status === 'queued')) {
-  console.log(`Re-enfileirando missão ${m.id} após reinício.`);
+  logger.info('mission.requeued_after_restart', { missionId: m.id });
   enqueueMission(store, config, m.id, null, [], null, missionExtras(store.get(m.id)));
 }
 
@@ -310,10 +315,9 @@ async function resolveActor(req, { allowApiKey = false } = {}) {
   const token = (header.startsWith('Bearer ') ? header.slice(7).trim() : '')
     || String(req.headers['x-team-key'] || '').trim();
   if (token && teamKeyMatches(token)) {
-    return {
-      type: 'team-key', orgId: 'legacy', role: 'master',
-      userId: null, email: null, permissions: [...USER_PERMISSIONS],
-    };
+    // Escopo mínimo (src/team-key.js): notificar + ler missões legadas.
+    // Nada de master sem login.
+    return teamKeyActor();
   }
   if (token && token.startsWith('strata_')) {
     if (!allowApiKey) {
@@ -343,14 +347,11 @@ async function resolveActor(req, { allowApiKey = false } = {}) {
       permissions: [],
     };
   }
-  if (!config.teamApiKey && !panelToken) {
-    // Desenvolvimento sem nenhuma proteção configurada (como antes).
-    return {
-      type: 'team-key', orgId: 'legacy', role: 'master',
-      userId: null, email: null, permissions: [...USER_PERMISSIONS], openDev: true,
-    };
+  if (!config.teamApiKey && !panelToken && config.allowOpenDev) {
+    // Desenvolvimento local com opt-in explícito ALLOW_OPEN_DEV=true.
+    return openDevActor();
   }
-  const e = new Error('Não autorizado. Faça login no painel ou envie Authorization: Bearer <TEAM_API_KEY>.');
+  const e = new Error('Não autorizado. Faça login no painel.');
   e.status = 401;
   throw e;
 }
@@ -361,9 +362,7 @@ function clientIp(req) {
 }
 
 function hasPerm(actor, perm) {
-  if (actor.type === 'team-key') return true;
-  if (actor.type === 'api-key') return (actor.scopes || []).includes(perm);
-  return (actor.permissions || []).includes(perm);
+  return actorHasPermission(actor, perm);
 }
 
 function requirePerm(actor, perm, label) {
@@ -557,6 +556,17 @@ async function approveMission(actor, id, body) {
 }
 
 const server = http.createServer(async (req, res) => {
+  const requestStartedAt = Date.now();
+  res.on('finish', () => {
+    // Log estruturado de requisição (sem corpo, sem credencial).
+    const fields = {
+      method: req.method, path: String(req.url || '').split('?')[0],
+      status: res.statusCode, ms: Date.now() - requestStartedAt,
+    };
+    if (res.statusCode >= 500) logger.error('http.request', fields);
+    else if (res.statusCode >= 400) logger.warn('http.request', fields);
+    else logger.info('http.request', fields);
+  });
   try {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, corsHeaders(req));
@@ -566,12 +576,15 @@ const server = http.createServer(async (req, res) => {
     const parts = url.pathname.split('/').filter(Boolean);
 
     if (req.method === 'GET' && url.pathname === '/health') {
-      return sendJson(req, res, 200, {
-        status: 'ok', provider: config.llm.provider, model: config.llm.model,
-        version: VERSION,
-        features: ['agents-dashboard', 'agent-types-crud', 'user-permissions',
-          'api-keys', 'integration-api-v1', 'webhooks', 'persona-copilot', 'mission-automation'],
+      const health = healthSummary({
+        version: VERSION, provider: config.llm.provider, model: config.llm.model,
+        stateLoaded: state.loaded, missionsLoaded: store.loaded,
+        missions: [...store.missions.values()],
+        supabaseConfigured: Boolean(config.supabase.url && config.supabase.serviceKey),
+        teamKeyConfigured: Boolean(config.teamApiKey),
+        startedAtMs: STARTED_AT_MS,
       });
+      return sendJson(req, res, health.status === 'ok' ? 200 : 503, health);
     }
 
     // ----- API de integração /api/v1 (chave própria, escopos, limites) -----
@@ -672,7 +685,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/integrations/status') {
+      if (!(actor.type === 'panel' && actor.role === 'master') && !actor.openDev) {
+        throw Object.assign(new Error('Só o Master do painel vê o status das integrações.'), { status: 403 });
+      }
       return sendJson(req, res, 200, buildIntegrationsStatus(config));
+    }
+
+    // Observabilidade: saúde + erros/falhas recentes, só Master.
+    if (req.method === 'GET' && url.pathname === '/observability') {
+      if (!(actor.type === 'panel' && actor.role === 'master') && !actor.openDev) {
+        throw Object.assign(new Error('Só o Master do painel vê a observabilidade.'), { status: 403 });
+      }
+      return sendJson(req, res, 200, {
+        health: healthSummary({
+          version: VERSION, provider: config.llm.provider, model: config.llm.model,
+          stateLoaded: state.loaded, missionsLoaded: store.loaded,
+          missions: [...store.missions.values()],
+          supabaseConfigured: Boolean(config.supabase.url && config.supabase.serviceKey),
+          teamKeyConfigured: Boolean(config.teamApiKey),
+          startedAtMs: STARTED_AT_MS,
+        }),
+        recentErrors: errorLog.list(50),
+      });
     }
 
     // Aviso WhatsApp ao dono (aprovação de disparo AI Sales etc.):
@@ -787,7 +821,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
       const brief = validateCopilotBrief(body);
       // Teto de concessão: master concede tudo; operador, só o que tem.
-      const grantable = actor.role === 'master' || actor.type === 'team-key'
+      const grantable = actor.role === 'master'
         ? [...AGENT_PERMISSIONS]
         : AGENT_PERMISSIONS.filter((p) => (actor.permissions || []).includes(p));
       let llm = config.llm;
@@ -968,14 +1002,30 @@ const server = http.createServer(async (req, res) => {
 
     return fail(req, res, 404, 'Rota não encontrada.');
   } catch (err) {
-    return fail(req, res, err.status || 500, err.message);
+    const status = err.status || 500;
+    if (status >= 500) {
+      errorLog.record('http.error', {
+        method: req.method, path: String(req.url || '').split('?')[0],
+        status, error: err.message,
+      });
+    }
+    return fail(req, res, status, err.message);
   }
 });
 
 server.listen(config.port, config.host, () => {
-  console.log(`Strata AI / time agêntico da Clyro no ar — http://${config.host}:${config.port} (v${VERSION})`);
-  console.log(`Provedor de LLM: ${config.llm.provider} (${config.llm.model}) via ${config.llm.baseUrl}`);
-  console.log(`Diretório de dados: ${config.dataDir}`);
-  console.log(`Persistência no Supabase: ${config.supabase.url && config.supabase.serviceKey ? 'ativa (missões + estado Strata)' : 'desligada (só disco temporário)'}`);
-  console.log(`Autenticação: TEAM_API_KEY ${config.teamApiKey ? 'ativa' : 'desativada'} · login do painel ${config.supabase.url ? 'validado no servidor' : 'sem Supabase (fail-closed nas rotas de usuário)'}`);
+  logger.info('server.started', {
+    version: VERSION, host: config.host, port: config.port,
+    provider: config.llm.provider, model: config.llm.model,
+    supabasePersistence: Boolean(config.supabase.url && config.supabase.serviceKey),
+    scopedLegacyAuth: Boolean(config.teamApiKey),
+    panelLogin: Boolean(config.supabase.url),
+    openDev: Boolean(config.allowOpenDev),
+    missionTimeoutMs: config.missionTimeoutMs, execTimeoutMs: config.execTimeoutMs,
+  });
+  if (config.allowOpenDev) {
+    logger.warn('server.open_dev_enabled', {
+      warning: 'ALLOW_OPEN_DEV=true: serviço aberto sem login. Nunca em produção.',
+    });
+  }
 });

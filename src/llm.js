@@ -7,6 +7,7 @@
 // A chave nunca aparece em logs ou mensagens de erro.
 
 import { callUsage } from './usage.js';
+import { logger } from './observability.js';
 
 const FETCH_TIMEOUT_MS = 300000; // 5 min por chamada
 
@@ -493,7 +494,7 @@ export async function chat(llm, { system, messages, maxTokens, onUsage, onEvent 
           reason: err.status ? `HTTP ${err.status}` : 'falha recuperável',
           at: new Date().toISOString(),
         });
-        console.log(`Fallback de LLM: ${engine.providerKey || engine.provider} -> ${next.providerKey || next.provider} (${err.status ? 'HTTP ' + err.status : 'falha recuperável'}).`);
+        logger.warn('llm.fallback', { from: engine.providerKey || engine.provider, to: next.providerKey || next.provider, status: err.status || null });
       }
       // Outro agente já trocou o motor: tenta de novo com o novo ativo.
     }

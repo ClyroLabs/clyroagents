@@ -22,7 +22,8 @@ services:
       # (Environment Variables) após criar o serviço.
       - key: LLM_API_KEY
         sync: false
-      # Chave de acesso à API do time (gerada automaticamente pelo Render).
-      # Envie como Authorization: Bearer <TEAM_API_KEY> nas chamadas.
+      # Chave legada de escopo mínimo (só /notify/whatsapp + leitura de
+      # missões legadas; ver docs/FASE1-PLATAFORMA.md). Operação de
+      # missões é pelo login do painel ou chave strata_live_…
       - key: TEAM_API_KEY
         generateValue: true

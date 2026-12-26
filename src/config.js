@@ -148,6 +148,13 @@ export function loadConfig(env = process.env) {
       serviceKey: env.SUPABASE_SERVICE_KEY || '',
     },
     maxAgentSteps: Number(env.MAX_AGENT_STEPS || 50),
+    // Sandbox/limites de execução (fase 1): teto de tempo por missão
+    // (padrão 4h; 0 desliga) e por comando de shell/git do agente
+    // (padrão 120s). Modo aberto de desenvolvimento só com opt-in.
+    missionTimeoutMs: env.MISSION_TIMEOUT_MS === undefined
+      ? 4 * 60 * 60 * 1000 : Math.max(0, Number(env.MISSION_TIMEOUT_MS) || 0),
+    execTimeoutMs: Math.max(1000, Number(env.EXEC_TIMEOUT_MS || 120000) || 120000),
+    allowOpenDev: String(env.ALLOW_OPEN_DEV || '').toLowerCase() === 'true',
     dataDir: env.DATA_DIR || new URL('./data', import.meta.url).pathname,
     gitUserName: env.GIT_USER_NAME || 'Time Agêntico Clyro',
     gitUserEmail: env.GIT_USER_EMAIL || 'time@clyro.local',

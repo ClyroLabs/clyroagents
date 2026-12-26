@@ -105,7 +105,7 @@ async function listTopLevel(workdir, limit = 200) {
   return res.output.split('\n').slice(0, limit).join('\n');
 }
 
-export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null, projectMemories = [], memoryEnabled = true, repoUrl = '', agentTypes = null, agentType = null }) {
+export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DEFAULT_RULES, onPhase = () => {}, onStep = () => {}, commitChanges = null, references = [], durationDays = null, deadlineAt = null, teamMode = 'full', effortLevel = 'medium', usageTracker = null, projectMemories = [], memoryEnabled = true, repoUrl = '', agentTypes = null, agentType = null, missionTimeoutMs = 0, execTimeoutMs = undefined }) {
   const mode = teamModeInfo(teamMode);
   const effort = effortLevelInfo(effortLevel);
   const refsText = referencesPrompt(references);
@@ -137,7 +137,11 @@ export async function runTeam({ llm, mission, workdir, maxSteps = 50, rules = DE
     }
   };
   const tracker = usageTracker || { byAgent: [], events: [] };
-  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker, memoryEnabled: memoryOn, projectMemories: selectedMemories, memoryText };
+  const ctx = { llm, mission, workdir, maxSteps, rules, onStep, refsText, deadlineText, mode, effort, references, durationDays, deadlineAt, startedAt, phases, commits, setPhase, commit, tracker, memoryEnabled: memoryOn, projectMemories: selectedMemories, memoryText,
+    // Teto de tempo de execução da missão (sandbox): vale para todos os
+    // agentes da missão; 0 desliga. Diferente do prazo de referência.
+    missionDeadlineAtMs: missionTimeoutMs > 0 ? Date.now() + missionTimeoutMs : null,
+    execTimeoutMs };
   // Tipos de agente do dashboard (quando o servidor os fornece): sem
   // eles, comportamento clássico idêntico ao anterior.
   ctx.typesById = new Map((Array.isArray(agentTypes) ? agentTypes : []).map((t) => [t.id, t]));
@@ -223,6 +227,8 @@ async function runTracked(ctx, args) {
   try {
     const run = await runAgent({
       ...agentArgs,
+      deadlineAtMs: ctx.missionDeadlineAtMs,
+      execTimeoutMs: ctx.execTimeoutMs,
       llm: type ? llmForType(ctx, type) : args.llm,
       allowedTools: type ? effectiveTools(type) : null,
       system: type && type.instructions

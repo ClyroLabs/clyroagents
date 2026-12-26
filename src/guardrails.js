@@ -15,6 +15,13 @@ const BLOCKED_PATH_PATTERNS = [
   /(^|\/)trivy_report[^/]*\.txt$/i, // relatórios de scan (contêm segredos)
   /(^|\/)\.git(\/|$)/, // internals do git (o git em si usa comandos próprios)
   /(^|\/)node_modules(\/|$)/, // dependências: grandes e fora do escopo
+  /(^|\/)\.ssh(\/|$)/, // chaves SSH
+  /(^|\/)\.aws(\/|$)/, // credenciais AWS
+  /(^|\/)\.gnupg(\/|$)/, // chaves GPG
+  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\..*)?$/i, // chaves privadas SSH
+  /\.(pem|key|p12|pfx)$/i, // certificados/chaves privadas
+  /(^|\/)credentials(\.(json|txt|ya?ml|ini|env))?$/i, // arquivos de credenciais
+  /(^|\/)\.netrc$/i,
 ];
 
 // Palavras/comandos bloqueados em comandos de shell dos agentes.
@@ -56,10 +63,26 @@ export function isBlockedPath(input) {
   return BLOCKED_PATH_PATTERNS.some((re) => re.test(normalized));
 }
 
+// Padrões de comando que vazam ambiente/segredo ou escapam do workdir,
+// mesmo sem citar .env: dump de variáveis, /proc, chaves SSH/AWS e
+// leitura de caminhos absolutos fora do repositório via cat/head/tail.
+const BLOCKED_COMMAND_PATTERNS = [
+  /(^|[\s;&|])printenv(\s|$|[;&|])/, // dump do ambiente do processo
+  /(^\s*|[;&|]\s*)env(\s|$|[;&|])/,
+  /\/proc\//, // /proc/self/environ e afins
+  /\.ssh(\/|\s|$)/,
+  /\.aws(\/|\s|$)/,
+  /id_(rsa|ed25519|ecdsa|dsa)\b/,
+  /\.(pem|key|p12|pfx)\b/,
+  /(^|[\s;&|])(cat|head|tail|less|more|strings|xxd|od)\s+[^;&|]*\/(etc|home|root|var)\//,
+  /\$\{?[a-z_]*(api_key|token|secret|password|senha)[a-z_]*\}?/i, // ecoar segredo do ambiente
+];
+
 export function isBlockedCommand(command) {
   if (typeof command !== 'string' || !command.trim()) return true;
-  const lower = ` ${command.toLowerCase()} `;
-  return BLOCKED_COMMAND_TOKENS.some((token) => lower.includes(token));
+  const lower = ` ${command.trim().toLowerCase()} `;
+  if (BLOCKED_COMMAND_TOKENS.some((token) => lower.includes(token))) return true;
+  return BLOCKED_COMMAND_PATTERNS.some((re) => re.test(lower));
 }
 
 // Resolve um caminho dentro do workdir; lança se escapar dele ou for bloqueado.

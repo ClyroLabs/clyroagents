@@ -106,15 +106,18 @@ sempre ligada) e guarde os relatórios via API. Missões rodam **uma por vez**
 
 ## API
 
-Autenticação (se `TEAM_API_KEY` estiver definida — recomendado em
-produção): `Authorization: Bearer <TEAM_API_KEY>` em todas as rotas
-`/missions`. O `/health` é público.
+Autenticação: login do painel (`X-Panel-Token`) para operar missões, ou
+chave de integração `strata_live_…` na API `/api/v1`. A `TEAM_API_KEY`
+legada tem escopo mínimo desde a v2.3.0 (só `POST /notify/whatsapp` e
+leitura de missões legadas — ver `docs/FASE1-PLATAFORMA.md`); ela NÃO
+cria nem aprova missão. O `/health` é público. Sem credencial = 401;
+modo aberto só com `ALLOW_OPEN_DEV=true` (dev local).
 
 ### Criar uma missão
 
 ```bash
 curl -X POST https://<sua-url>.onrender.com/missions \
-  -H "Authorization: Bearer $TEAM_API_KEY" \
+  -H "X-Panel-Token: <token do login do painel>" \
   -H "Content-Type: application/json" \
   -d '{"mission":"Corrigir o bug de login e cobrir com testes","repo_url":"https://github.com/ClyroLabs/clyromed.git","branch":"main"}'
 # → 202 {"id":"...","status":"queued"}
@@ -127,7 +130,7 @@ padrão do repositório).
 
 ```bash
 curl https://<sua-url>.onrender.com/missions/<id> \
-  -H "Authorization: Bearer $TEAM_API_KEY"
+  -H "X-Panel-Token: <token do login do painel>"
 ```
 
 Resposta: `status` (`queued`, `running`, `completed`, `blocked`,
@@ -445,11 +448,13 @@ origem da seleção muda.
   logs): arquivo local + espelho no Supabase do painel numa linha reservada
   de `panel_missions` (`__strata_state__`, `organization_id` nulo — invisível
   ao cliente pelo RLS, acessível só via service_role no servidor). Sem DDL
-  manual. Próximo passo sugerido: migrar para tabelas próprias
-  (`agent_types`, `user_permissions`, `api_keys`, `audit_log`) com RLS quando
-  houver janela para aplicar SQL no Supabase.
-- **Limites honestos**: a `TEAM_API_KEY` legada continua com poder total nas
-  rotas do painel (compatibilidade) — quem a tem dispensa login; permissões
+  manual. A migração para tabelas próprias com RLS está preparada
+  (`painel-time-agentico/supabase-estrutura-v6-strata-state.sql` +
+  `src/state-tables.js`), ainda não aplicada — ver `docs/FASE1-PLATAFORMA.md`.
+- **Limites honestos**: a `TEAM_API_KEY` legada tem escopo mínimo desde a
+  v2.3.0 (notificar + ler missões legadas; ver `docs/FASE1-PLATAFORMA.md`),
+  mas ainda existe para o conector de notificação — aposentadoria completa
+  exige trocar esse conector e remover a variável do Render. Permissões
   por usuário valem para quem entra pelo login do painel. Permissões de
   agente `supabase:*`/`deploy`/`messages:send` não têm ferramenta própria
   exposta aos agentes hoje: são registradas, limitam publicação/notificação

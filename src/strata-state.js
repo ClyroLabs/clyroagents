@@ -19,6 +19,7 @@ import path from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isPrivateHost } from './config.js';
 import { DEFAULT_AUTOMATION_RULES, validateAutomationRules } from './automation.js';
+import { logger, errorLog } from './observability.js';
 
 export const STATE_ROW_ID = '__strata_state__';
 
@@ -303,10 +304,10 @@ export class StrataState {
             fromSupabase = true;
           }
         } else {
-          console.error(`Strata state: Supabase HTTP ${res.status} ao restaurar.`);
+          errorLog.record('state.restore_http_error', { status: res.status }); logger.error('state.restore_http_error', { status: res.status });
         }
       } catch (err) {
-        console.error(`Strata state: Supabase inacessível ao restaurar: ${err.message}`);
+        errorLog.record('state.restore_unreachable', { error: err.message }); logger.error('state.restore_unreachable', { error: err.message });
       }
     }
     if (!fromSupabase) {
@@ -316,7 +317,7 @@ export class StrataState {
       } catch { /* primeira vez: começa vazio, seed por org na leitura */ }
     }
     this.loaded = true;
-    console.log(`Strata state carregado (${fromSupabase ? 'Supabase' : 'disco local'}): ${Object.keys(this.data.orgs).length} workspace(s).`);
+    logger.info('state.loaded', { source: fromSupabase ? 'supabase' : 'disco local', workspaces: Object.keys(this.data.orgs).length });
     return this;
   }
 
@@ -371,7 +372,7 @@ export class StrataState {
     if (this._logSaveTimer) return;
     this._logSaveTimer = setTimeout(() => {
       this._logSaveTimer = null;
-      this.save().catch((err) => console.error(`Strata state: falha ao salvar logs: ${err.message}`));
+      this.save().catch((err) => { errorLog.record('state.save_logs_failed', { error: err.message }); logger.error('state.save_logs_failed', { error: err.message }); });
     }, 5000);
     this._logSaveTimer.unref?.();
   }

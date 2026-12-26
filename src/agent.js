@@ -69,16 +69,25 @@ function compactTranscript(transcript, maxChars = 100000) {
   return [first, { role: 'user', content: '[histórico antigo resumido pelo sistema para economizar contexto]' }, ...keep];
 }
 
-export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000, onUsage = null, onEvent = null, allowedTools = null }) {
+export async function runAgent({ llm, role, system, user, workdir, maxSteps = 50, onStep = () => {}, maxTokens = undefined, contextChars = 100000, onUsage = null, onEvent = null, allowedTools = null, deadlineAtMs = null, execTimeoutMs = undefined }) {
   const usage = { role, ...emptyUsage(), providers: [] };
   const events = [];
   const recordUsage = (u) => { addUsage(usage, u); const k = `${u.provider || '?'}/${u.model || '?'}`; if (!usage.providers.includes(k)) usage.providers.push(k); if (onUsage) onUsage({ role, ...u }); };
   const recordEvent = (e) => { const ev = { role, ...e }; events.push(ev); if (onEvent) onEvent(ev); };
-  const tools = createTools(workdir, allowedTools);
+  const tools = createTools(workdir, allowedTools, { execTimeoutMs });
   const systemPrompt = `${system}\n\n${toolInstructions(allowedTools)}`;
   let transcript = [{ role: 'user', content: user }];
 
   for (let step = 1; step <= maxSteps; step += 1) {
+    // Teto de tempo da missão: checado entre passos (não mata chamada
+    // em andamento, mas nenhum passo novo começa depois do limite).
+    if (deadlineAtMs && Date.now() >= deadlineAtMs) {
+      recordEvent({ type: 'mission_timeout', at: new Date().toISOString() });
+      return {
+        result: null, steps: step - 1, finished: false, usage, events,
+        error: 'Limite de tempo da missão atingido (MISSION_TIMEOUT_MS); trabalho parcial preservado para revisão.',
+      };
+    }
     const text = await chat(llm, {
       system: systemPrompt,
       messages: compactTranscript(transcript, contextChars),

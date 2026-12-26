@@ -18,6 +18,8 @@
 //
 // A notificação nunca quebra a missão: qualquer falha é só registrada no log.
 
+import { logger, errorLog } from './observability.js';
+
 const GRAPH_VERSION = 'v21.0';
 const FETCH_TIMEOUT_MS = 30000;
 
@@ -86,7 +88,7 @@ export function notifyEnabled(notify) {
 // Nunca lança: falha de notificação não pode derrubar a fila de missões.
 export async function notifyMissionDone(config, record, fetchImpl = fetch) {
   const notify = config?.notify;
-  if (!notifyEnabled(notify)) { console.error('[notify] WhatsApp desativado: faltam WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID ou NOTIFY_WHATSAPP_TO.'); return { sent: false, reason: 'desativado' }; }
+  if (!notifyEnabled(notify)) { logger.warn('notify.disabled', { reason: 'faltam variáveis do WhatsApp no ambiente' }); return { sent: false, reason: 'desativado' }; }
   try {
     const url = `https://graph.facebook.com/${GRAPH_VERSION}/${notify.whatsappPhoneNumberId}/messages`;
     const res = await fetchImpl(url, {
@@ -100,15 +102,15 @@ export async function notifyMissionDone(config, record, fetchImpl = fetch) {
     });
     if (!res.ok) {
       const text = (await res.text().catch(() => '')).slice(0, 300);
-      console.error(`[notify] WhatsApp respondeu HTTP ${res.status}: ${text}`);
+      errorLog.record('notify.http_error', { status: res.status, detail: String(text).slice(0, 300) }); logger.error('notify.http_error', { status: res.status });
       return { sent: false, reason: `http-${res.status}` };
     }
     const data = await res.json().catch(() => ({}));
     const wamid = data?.messages?.[0]?.id || '';
-    console.log(`[notify] WhatsApp aceito pela Meta (missão ${record.id || '?'}, template ${notify.whatsappTemplate || 'texto livre'}${wamid ? `, wamid ${wamid}` : ''}).`);
+    logger.info('notify.sent', { missionId: record.id || null, template: notify.whatsappTemplate || null });
     return { sent: true, wamid };
   } catch (err) {
-    console.error(`[notify] Falha ao notificar por WhatsApp: ${err.message}`);
+    errorLog.record('notify.failed', { error: err.message }); logger.error('notify.failed', { error: err.message });
     return { sent: false, reason: 'rede' };
   }
 }
