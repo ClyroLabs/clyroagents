@@ -232,14 +232,23 @@ test('onboarding deriva estado do que existe, sem inventar', () => {
 });
 
 // ---------- flag de backend do estado ----------
-test('STRATA_STATE_BACKEND é só leitura: tables não vira a chave sem prova', () => {
-  assert.deepEqual(resolveStateBackend({}),
-    { requested: 'mirror', effective: 'mirror', tablesProven: false, warning: null });
+test('STRATA_STATE_BACKEND: mirror padrão, shadow e tables atrás da flag', () => {
+  assert.deepEqual(resolveStateBackend({}), {
+    requested: 'mirror', effective: 'mirror',
+    tablesApplied: true, tablesProven: false, warning: null,
+  });
+  const shadow = resolveStateBackend({ STRATA_STATE_BACKEND: 'tables-shadow' });
+  assert.equal(shadow.requested, 'tables-shadow');
+  assert.equal(shadow.effective, 'tables-shadow');
+  assert.match(shadow.warning, /sem efeito no cliente/);
   const tables = resolveStateBackend({ STRATA_STATE_BACKEND: 'tables' });
   assert.equal(tables.requested, 'tables');
-  assert.equal(tables.effective, 'mirror');
-  assert.match(tables.warning, /não foram provadas/);
+  assert.equal(tables.effective, 'tables');
+  // Cópia aplicada não é período de shadow provado.
+  assert.equal(tables.tablesProven, false);
+  assert.match(tables.warning, /após o período de tables-shadow/);
   const invalid = resolveStateBackend({ STRATA_STATE_BACKEND: 'postgres' });
   assert.equal(invalid.requested, 'mirror');
+  assert.equal(invalid.effective, 'mirror');
   assert.match(invalid.warning, /inválido/);
 });

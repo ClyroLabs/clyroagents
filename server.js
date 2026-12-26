@@ -88,9 +88,10 @@ import { runEvals, DEFAULT_EVAL_CASES, formatEvalReport } from './src/evals.js';
 import { buildOnboardingChecklist } from './src/onboarding.js';
 import { resolveStateBackend } from './src/state-backend.js';
 
-const VERSION = '2.5.0';
-// Flag só lida/reportada: backend efetivo continua o espelho até as
-// tabelas próprias serem provadas (src/state-backend.js).
+const VERSION = '2.6.0';
+// Backend do estado: mirror (padrão) | tables-shadow | tables
+// (src/state-backend.js). Tabelas aplicadas como cópia em
+// 26/12/2026; shadow/tables só ligam por variável no Render.
 const STATE_BACKEND = resolveStateBackend();
 const STARTED_AT_MS = Date.now();
 
@@ -104,7 +105,8 @@ try {
 
 const store = new MissionStore(config.dataDir, config.supabase);
 await store.load();
-const state = new StrataState(config.dataDir, config.supabase);
+const state = new StrataState(config.dataDir, config.supabase, fetch,
+  { backend: STATE_BACKEND.effective });
 await state.load();
 const apiRateLimiter = new RateLimiter();
 const copilotRateLimiter = new RateLimiter();
@@ -766,7 +768,7 @@ const server = http.createServer(async (req, res) => {
         health,
         recentErrors: errorLog.list(50),
         alerts: { summary: alertLog.summary(), open: alertLog.list({ status: 'open' }) },
-        stateBackend: STATE_BACKEND,
+        stateBackend: { ...STATE_BACKEND, runtime: state.backendStatus() },
       });
     }
 

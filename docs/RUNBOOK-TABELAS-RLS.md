@@ -3,47 +3,52 @@
 Data: 26/12/2026. SQL: `painel-time-agentico/supabase-estrutura-v6-strata-state.sql`
 (revisado nesta data — ver §6). Mapeamento testável: `src/state-tables.js`.
 
-## 0. Bloqueio exato atual (ler primeiro)
+## 0. Estado atual (26/12/2026, após "prossigamos" do Bruno)
 
-**Não há caminho provado de aplicação hoje.** Três fatos, verificados no código:
+**Tabelas aplicadas em produção como cópia; shadow implementado na
+v2.6.0 local, ainda sem deploy e sem ativação no Render.**
 
-1. **Sem ambiente de teste**: neste ambiente não há Postgres, Docker nem
-   Supabase local (`psql`/`postgres`/`docker`/`supabase` ausentes). O DDL e a
-   migração nunca rodaram contra um Postgres real — só o mapeamento
-   estado ↔ linhas tem round-trip provado em teste
-   (`test/fase1-plataforma.test.js`).
-2. **Runtime não lê/escreve nas tabelas**: não existe flag
-   `STRATA_STATE_BACKEND` nem qualquer leitura das tabelas `strata_*` no
-   backend. `src/strata-state.js` continua gravando no espelho
-   `__strata_state__` (linha reservada de `panel_missions`). Aplicar o SQL
-   sozinho **não muda comportamento nenhum** — só cria tabelas e copia dados.
-3. **Mapeamento incompleto para o estado v2.4.0**: `src/state-tables.js`
-   cobre 6 coleções (`agentTypes`, `userPermissions`, `apiKeys`, `audit`,
-   `apiLogs`, `automationRules`). O estado atual tem também `connectors`,
-   `triggers`, `businessActions` e `workspaceSettings`
-   (`src/strata-state.js`, `emptyOrg`). O SQL já foi estendido com as 4
-   tabelas novas; **a frente de backend precisa estender
-   `stateToRows`/`rowsToState`** (e o teste de round-trip) antes de ligar
-   qualquer leitura/escrita, senão a automação de negócios some na troca.
+1. **Prova em Postgres real local** (PostgreSQL 19 embutido, papéis
+   `anon`/`authenticated`/`service_role`, espelho sintético com 2 orgs
+   incl. `legacy`, chave revogada e itens malformados; script em
+   `scripts/prova-tabelas-rls.mjs`): SQL aplicado 2× sem erro,
+   contagens exatas nas **16 tabelas**, RLS ligado e 0 policies,
+   leitura de cliente negada, espelho intacto e round-trip sem perda.
+2. **Prova no Supabase de teste** (projeto existente
+   `Clyro Labs Development`, por decisão do Bruno — plano gratuito sem
+   vaga para projeto novo): espelho sintético, SQL rodado 2×,
+   contagens batendo, RLS fechado; tabelas de teste apagadas depois.
+3. **Aplicação em produção como cópia** (`painel-time-agentico`,
+   `qayfsgvaqvjecpmbtswi`), com backup prévio da linha
+   `__strata_state__` exportado para fora do Supabase: 16 tabelas,
+   **zero divergências** espelho × tabelas (41 linhas), RLS ligado,
+   0 policies, 0 grants para `anon`/`authenticated`/`PUBLIC`, espelho
+   e `panel_missions` intactos. Leitura/escrita continuam no espelho.
+4. **Shadow + tables implementados** (v2.6.0, `src/state-backend.js`,
+   `src/state-tables.js`, `src/strata-state.js`): ver §4. Suíte com
+   testes novos de shadow/divergência/falha/round-trip verdes.
+   **Nada deployado e nenhuma variável alterada nesta rodada** — a
+   ativação do shadow em produção é reportada antes, com o período
+   sugerido no §4, para o Bruno decidir.
 
-Portanto a ordem obrigatória é: **provar em teste → estender mapeamento →
-implementar flag → virar a chave**. Pular para produção é proibido por este
-runbook.
+Ordem obrigatória: **provar em teste → aplicar em produção (só cópia)
+→ deploy com mirror → tables-shadow pelo período combinado → tables**.
+Pular o shadow é proibido por este runbook.
 
 ## 1. Pré-checagens
 
-- [ ] Autorização do Bruno para mexer no Supabase (teste e, depois, produção).
-- [ ] Backup do espelho: no SQL Editor do projeto de produção, exportar a
+- [x] Autorização do Bruno para ir para o Supabase (26/12/2026). Aplicação em produção e virada da flag continuam reportadas antes de executar.
+- [x] Backup do espelho: no SQL Editor do projeto de produção, exportar a
       linha `__strata_state__` de `panel_missions` (o `record` inteiro) e
       guardar fora do Supabase. É o rollback de dados.
-- [ ] Confirmar a versão do backend em produção e que o estado gravado já
+- [x] Confirmar a versão do backend em produção e que o estado gravado já
       inclui as coleções novas (se produção ainda é v2.3.0, `connectors`
       etc. podem não existir no espelho — a migração trata ausência como
       vazio, sem erro).
 - [ ] Janela sem escrita concorrente para a conferência final (a migração é
       um retrato; escrita nova no espelho depois da cópia não aparece nas
       tabelas até reexecutar).
-- [ ] Quem executa tem acesso ao SQL Editor com papel que cria tabela/RLS
+- [x] Quem executa tem acesso ao SQL Editor com papel que cria tabela/RLS
       (postgres/service role do dashboard) — nunca expor `service_role` fora
       do servidor.
 
@@ -67,7 +72,7 @@ runbook.
 
 ## 3. Conferência espelho × tabelas
 
-As consultas prontas estão no fim do arquivo SQL (contagens por org nas 10
+As consultas prontas estão no fim do arquivo SQL (contagens por org nas 16
 tabelas, contagens no espelho e checagem de RLS). Critérios de aceite:
 
 - [ ] Para cada org, contagem de cada coleção na tabela = contagem no
@@ -77,39 +82,87 @@ tabelas, contagens no espelho e checagem de RLS). Critérios de aceite:
       igual a `'null'::jsonb`.
 - [ ] Chaves: toda chave ativa do espelho existe em `strata_api_keys` com o
       mesmo `key_hash`; revogadas com `revoked_at` preenchido.
-- [ ] RLS: `relrowsecurity = true` e **0 policies** nas 10 tabelas
+- [ ] RLS: `relrowsecurity = true` e **0 policies** nas 16 tabelas
       `strata_*`; `anon`/`authenticated` sem nenhum privilégio (testar com a
       chave anon do projeto de teste via REST: esperado 401/403 ou lista
       vazia — nunca linhas).
 - [ ] Amostragem de conteúdo: 2–3 registros por tabela conferidos campo a
       campo contra o espelho (`record` idêntico).
 
-## 4. Flag de leitura/escrita (implementação da frente de backend)
-
-Desenho proposto — **ainda não existe no código**:
+## 4. Flag de leitura/escrita (implementado na v2.6.0)
 
 | Valor de `STRATA_STATE_BACKEND` | Comportamento |
 |---|---|
-| ausente / `mirror` (padrão) | Hoje: espelho `__strata_state__` é a fonte. |
-| `tables-shadow` | Lê do espelho; a cada gravação, grava também nas tabelas e loga divergência de contagem. Sem efeito no cliente. |
-| `tables` | Tabelas são a fonte; espelho continua sendo gravado como backup por um período combinado. |
+| ausente / `mirror` (padrão) | Espelho `__strata_state__` é a fonte (arquivo local + espelho). |
+| `tables-shadow` | Lê do espelho; a cada gravação grava também nas tabelas e confere contagens + conteúdo. Falha/divergência é logada, contada e alertável, **sem mudar o resultado para o cliente**. |
+| `tables` | Tabelas são a fonte; arquivo local e espelho continuam gravados como backup de transição. Falha nas tabelas **fecha a operação** — nunca cai em silêncio para o espelho velho. |
 
-Regras da virada:
+Como a sincronização funciona (`StrataState._syncTables`):
 
-1. Estender `src/state-tables.js` para as 10 coleções + round-trip testado
-   (incluindo org `legacy`, coleções vazias e `workspaceSettings` padrão).
-2. Subir com `tables-shadow` no ambiente de teste, rodar a suíte e um ciclo
-   real (criar agente, chave, conector, ação; aprovar; conferir auditoria).
-3. Em produção: `tables-shadow` por um período curto combinado com o Bruno,
-   conferindo divergências = 0; depois `tables`.
-4. Falha fechado: se as tabelas não responderem em modo `tables`, a operação
-   sensível é negada (mesmo princípio atual do espelho) — nunca cair
-   silenciosamente para o espelho velho e fingir que gravou.
+- Retrato consistente do estado → linhas das 16 tabelas
+  (`stateToRows` + `normalizeRows`), **validadas antes de escrever**
+  (PK, `key_hash`, `action`, timestamps, duplicidades): estado
+  inválido não vira escrita parcial silenciosa.
+- Lê as identidades atuais, faz upsert em lote por PK, apaga linhas
+  que saíram do estado (remoções/truncamentos) e relê tudo para
+  comparar esperado × atual (contagens, faltantes, extras, alteradas;
+  timestamps normalizados). Leitura paginada.
+- Sem transação entre tabelas (REST): falha no meio deixa cópia
+  parcial. No shadow, isso é registrado e o próximo save regrava o
+  retrato inteiro (cura sozinho); no modo `tables`, a operação é
+  negada e o backup não é tocado.
+- Observabilidade: `GET /observability` (Master) traz
+  `stateBackend.runtime` (modo, origem da carga, execuções/falhas do
+  shadow, últimas divergências, contagens, último erro); logs
+  `state.shadow_ok` / `state.shadow_divergence` / `state.shadow_failed`
+  / `state.tables_save_failed` / `state.tables_backup_failed`; alertas
+  registrados `state_tables_shadow_failed`, `state_tables_divergence`,
+  `state_tables_failed`, `state_tables_backup_failed` (só registro,
+  nenhum envio externo). Contadores são do processo: reinício zera —
+  os logs do Render são o histórico do período.
+- Modo `tables` sem Supabase configurado, ou com as tabelas
+  inacessíveis na carga: o serviço **não sobe** com estado velho
+  (`load()` lança, `loaded=false`). É o comportamento desejado:
+  corrigir a variável/credencial e reiniciar.
+
+### Ativação do shadow em produção (reportar antes; decisão do Bruno)
+
+1. Deploy da v2.6.0 **sem** a variável (mirror) e conferir
+   `/health` + `GET /observability` (`stateBackend.effective=mirror`).
+2. No Render, definir `STRATA_STATE_BACKEND=tables-shadow` e
+   reiniciar/redeployar. Conferir log de subida
+   (`stateBackendEffective=tables-shadow`) e `loadSource=supabase-mirror`.
+3. Ciclo controlado: criar/editar agente, criar e revogar chave de
+   teste, conector + gatilho + ação (aprovar não envia), conferir
+   auditoria e `stateBackend.runtime.lastShadowOk=true`,
+   `lastDivergences=[]`, nenhum alerta novo.
+4. **Período sugerido: 7 dias corridos**, fechando só com
+   divergências = 0, falhas de shadow = 0 e pelo menos ~50 gravações
+   de shadow no período (incluindo um reinício/deploy no meio). Se o
+   uso for baixo e não chegar a ~50 gravações, estender até 14 dias
+   ou até atingir o volume — o que vier depois. Qualquer divergência
+   ou falha zera a contagem do período até a causa ser entendida.
+5. Rollback do shadow a qualquer momento: remover a variável (ou
+   `mirror`) e reiniciar. As tabelas ficam como cópia; nada se perde.
+
+### Virada para `tables` (só após o shadow fechar limpo)
+
+1. Exportar backup fresco da linha `__strata_state__`.
+2. Definir `STRATA_STATE_BACKEND=tables` no Render e reiniciar.
+   Conferir `loadSource=tables`, ciclo controlado igual ao do shadow
+   e `lastBackupOk=true` (espelho recebendo o backup).
+3. Manter o backup no espelho por um período combinado (sugestão:
+   os mesmos 7 dias) antes de qualquer decisão de aposentar o
+   espelho — apagar o espelho é decisão separada (§7).
+4. Rollback: voltar para `mirror` e reiniciar **somente** com
+   `lastBackupOk=true` recente; se o backup falhou, primeiro
+   reconciliar tabelas → espelho e conferir contagens.
 
 ## 5. Rollback
 
-- **Antes da virada** (só SQL aplicado): nada a desfazer no runtime; as
-  tabelas são cópia. Se quiser remover: `drop table` das 10 `strata_*` e da
+- **Antes da virada** (cópia aplicada ou shadow ligado): voltar a
+  variável para `mirror`/remover e reiniciar; nada a desfazer no
+  runtime, as tabelas são cópia. Se quiser remover: `drop table` das 16 `strata_*` e da
   função `strata_safe_timestamptz` no SQL Editor (só com autorização).
 - **Depois da virada** (`tables`): voltar a flag para `mirror` e reiniciar o
   serviço. Como o espelho continuou sendo gravado no período de transição,
@@ -148,7 +201,12 @@ conferência, depois da virada — nunca automática nesta migração.
 
 ## 7. Decisões do Bruno
 
-1. Autorizar projeto/branch de teste no Supabase (e se pode usar cópia do
-   espelho real nele).
-2. Período de `tables-shadow` em produção antes da virada definitiva.
-3. Quando (e se) apagar o espelho após estabilidade nas tabelas.
+1. ~~Autorizar projeto/branch de teste~~ — feito em 26/12/2026
+   (teste no `Clyro Labs Development`, produção aplicada como cópia).
+2. **Ativar o `tables-shadow` em produção** (deploy da v2.6.0 +
+   variável no Render) e o período: sugestão de 7 dias corridos,
+   ~50 gravações, divergências/falhas = 0 (estender até 14 dias se o
+   volume for baixo) — ver §4.
+3. Virada para `tables` após o shadow fechar limpo, e por quanto
+   tempo manter o backup no espelho depois dela.
+4. Quando (e se) apagar o espelho após estabilidade nas tabelas.

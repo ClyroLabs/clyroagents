@@ -1,18 +1,26 @@
 // Estado do Strata AI além das missões: tipos de agente, permissões por
 // usuário, chaves de API de integração, auditoria e logs de API.
 //
-// Persistência: arquivo local (dataDir/strata-state.json) + espelho no
-// Supabase do painel (mesma service_role que já persiste panel_missions).
-// O espelho usa uma linha reservada de panel_missions com id
-// "__strata_state__" e organization_id NULL: a policy de leitura do
-// cliente exige organization_id da própria org, então nenhum usuário do
-// painel lê hashes de chave/auditoria direto pelo REST — só o servidor
-// (service_role) acessa. Sem tabelas novas, sem DDL manual; a migração
-// para tabelas próprias está documentada como próximo passo.
+// Persistência conforme STRATA_STATE_BACKEND (src/state-backend.js):
+//   mirror        arquivo local + espelho JSON no Supabase do painel
+//                 (linha reservada de panel_missions, id
+//                 "__strata_state__", organization_id NULL — nenhum
+//                 usuário do painel lê hashes/auditoria pelo REST;
+//                 só o servidor, via service_role).
+//   tables-shadow lê do espelho; a cada gravação grava também nas 16
+//                 tabelas próprias com RLS e confere contagens +
+//                 conteúdo. Falha/divergência nas tabelas é logada e
+//                 alertável, sem mudar o resultado para o cliente.
+//   tables        tabelas próprias são a fonte; arquivo local e
+//                 espelho continuam gravados como backup de
+//                 transição. Falha nas tabelas fecha a operação —
+//                 nunca cai em silêncio para o espelho velho.
 //
-// Falhar fechado: se o Supabase está configurado e a gravação falha,
-// save() lança e a operação sensível (criar/revogar chave, mudar
-// permissão) é negada em vez de fingir que persistiu.
+// Falhar fechado: se a fonte configurada não grava, save() lança e a
+// operação sensível (criar/revogar chave, mudar permissão) é negada
+// em vez de fingir que persistiu. A única exceção é o shadow (não é
+// fonte) e o backup no modo tables (a fonte já gravou; a falha do
+// backup é alertada e o próximo save regrava o retrato inteiro).
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -20,6 +28,11 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { isPrivateHost } from './config.js';
 import { DEFAULT_AUTOMATION_RULES, validateAutomationRules } from './automation.js';
 import { logger, errorLog } from './observability.js';
+import { alertLog } from './alerts.js';
+import {
+  STATE_TABLES, TABLE_PRIMARY_KEYS, stateToRows, rowsToState,
+  normalizeRows, validateStateRows, compareRows, countRows, rowIdentity,
+} from './state-tables.js';
 import {
   validateConnectorInput, validateTriggerInput, validateActionInput,
   validateWorkspaceSettings, DEFAULT_WORKSPACE_SETTINGS, BUSINESS_TEMPLATES,
@@ -99,6 +112,8 @@ function emptyOrg(now) {
     automationRules: { ...DEFAULT_AUTOMATION_RULES },
     connectors: [], triggers: [], businessActions: [],
     workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
+    triggerEvents: [], executorRuns: [], connectorChannels: {},
+    executorConfig: null, toolSettings: {}, missionConcurrency: null,
   };
 }
 
@@ -280,15 +295,49 @@ export function deriveAgentStatus(types, missions) {
 }
 
 export class StrataState {
-  constructor(dataDir, supabase = null, fetchImpl = fetch) {
+  constructor(dataDir, supabase = null, fetchImpl = fetch, options = {}) {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'strata-state.json');
     this.supabase = supabase && supabase.url && supabase.serviceKey ? supabase : null;
     this.fetchImpl = fetchImpl;
+    const backend = String(options.backend || 'mirror').trim().toLowerCase();
+    this.backend = ['mirror', 'tables-shadow', 'tables'].includes(backend)
+      ? backend : 'mirror';
+    this.logger = options.logger || logger;
+    this.errorLog = options.errorLog || errorLog;
+    this.alertLog = options.alertLog || alertLog;
+    this.tableTimeoutMs = options.tableTimeoutMs ?? 10000;
+    this.tablePageSize = Math.max(1, options.tablePageSize || 1000);
+    this.retryDelayMs = options.retryDelayMs ?? 250;
+    this.mirrorRetryDelayMs = options.mirrorRetryDelayMs ?? 1000;
     this.data = { version: 1, orgs: {} };
     this.loaded = false;
+    this.loadSource = null;
     this._saveQueue = Promise.resolve();
     this._logSaveTimer = null;
+    this._backendStatus = {
+      mode: this.backend,
+      loadSource: null,
+      shadowRuns: 0,
+      shadowFailures: 0,
+      divergenceRuns: 0,
+      lastShadowAt: null,
+      lastShadowOk: null,
+      lastDivergences: [],
+      lastTablesAt: null,
+      lastTablesOk: null,
+      lastBackupAt: null,
+      lastBackupOk: null,
+      lastCounts: null,
+      lastError: null,
+      lastErrorAt: null,
+    };
+  }
+
+  // Estado do backend de persistência, consultável na observabilidade
+  // (sem segredos: só modo, contagens, divergências e último erro).
+  backendStatus() {
+    return structuredClone(this._backendStatus);
   }
 
   headers(extra = {}) {
@@ -300,8 +349,40 @@ export class StrataState {
     };
   }
 
+  _sleep(ms) {
+    return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+  }
+
+  _recordBackendAlert(rule, severity, dedupeKey, message, facts = {}) {
+    try {
+      this.alertLog.record([{
+        rule, severity, dedupeKey, message,
+        facts: { mode: this.backend, ...facts },
+        evaluatedAt: new Date().toISOString(),
+      }]);
+    } catch { /* alerta é registro; nunca derruba a operação */ }
+  }
+
+  _backendFailure(event, err, { rule, severity = 'warning', dedupeSuffix = '' } = {}) {
+    const message = String(err?.message || err || 'erro desconhecido').slice(0, 500);
+    this._backendStatus.lastError = message;
+    this._backendStatus.lastErrorAt = new Date().toISOString();
+    this.errorLog.record(event, { mode: this.backend, error: message });
+    this.logger.error(event, { mode: this.backend, error: message });
+    if (rule) {
+      const hour = new Date().toISOString().slice(0, 13);
+      this._recordBackendAlert(rule, severity,
+        `${rule}:${dedupeSuffix || hour}`,
+        `Backend de estado (${this.backend}): ${message}`,
+        { error: message });
+    }
+    return message;
+  }
+
   async load() {
     await fs.mkdir(this.dataDir, { recursive: true });
+    if (this.backend === 'tables') return this._loadFromTables();
+
     let fromSupabase = false;
     if (this.supabase) {
       try {
@@ -316,20 +397,63 @@ export class StrataState {
             fromSupabase = true;
           }
         } else {
-          errorLog.record('state.restore_http_error', { status: res.status }); logger.error('state.restore_http_error', { status: res.status });
+          this.errorLog.record('state.restore_http_error', { status: res.status });
+          this.logger.error('state.restore_http_error', { status: res.status });
         }
       } catch (err) {
-        errorLog.record('state.restore_unreachable', { error: err.message }); logger.error('state.restore_unreachable', { error: err.message });
+        this.errorLog.record('state.restore_unreachable', { error: err.message });
+        this.logger.error('state.restore_unreachable', { error: err.message });
       }
     }
+    let fromDisk = false;
     if (!fromSupabase) {
       try {
         const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
-        if (parsed && parsed.orgs) this.data = parsed;
+        if (parsed && parsed.orgs) { this.data = parsed; fromDisk = true; }
       } catch { /* primeira vez: começa vazio, seed por org na leitura */ }
     }
     this.loaded = true;
-    logger.info('state.loaded', { source: fromSupabase ? 'supabase' : 'disco local', workspaces: Object.keys(this.data.orgs).length });
+    this.loadSource = fromSupabase ? 'supabase-mirror' : fromDisk ? 'disco local' : 'vazio';
+    this._backendStatus.loadSource = this.loadSource;
+    this.logger.info('state.loaded', {
+      source: this.loadSource, backend: this.backend,
+      workspaces: Object.keys(this.data.orgs).length,
+    });
+    if (this.backend === 'tables-shadow' && !this.supabase) {
+      const err = new Error('tables-shadow sem Supabase configurado: tabelas não serão gravadas nem conferidas.');
+      this._backendFailure('state.shadow_unconfigured', err,
+        { rule: 'state_tables_shadow_failed', dedupeSuffix: 'unconfigured' });
+    }
+    return this;
+  }
+
+  // Modo tables: a fonte são as tabelas. Qualquer falha aqui fecha o
+  // carregamento (loaded continua false e load() lança) — nunca cai
+  // para o espelho/disco velho fingindo que está atualizado.
+  async _loadFromTables() {
+    try {
+      if (!this.supabase) {
+        throw new Error('STRATA_STATE_BACKEND=tables exige SUPABASE_URL e SUPABASE_SERVICE_KEY configurados.');
+      }
+      const rows = await this._fetchAllTables({ attempts: 2 });
+      validateStateRows(normalizeRows(rows));
+      this.data = rowsToState(rows);
+    } catch (err) {
+      this.loaded = false;
+      this._backendStatus.lastTablesOk = false;
+      this._backendFailure('state.tables_load_failed', err,
+        { rule: 'state_tables_failed', severity: 'critical' });
+      throw new Error(`Não foi possível carregar o estado das tabelas próprias (${err.message}). Operação negada: sem cair para o espelho velho.`);
+    }
+    this.loaded = true;
+    this.loadSource = 'tables';
+    this._backendStatus.loadSource = this.loadSource;
+    this._backendStatus.lastTablesAt = new Date().toISOString();
+    this._backendStatus.lastTablesOk = true;
+    this.logger.info('state.loaded', {
+      source: 'tables', backend: this.backend,
+      workspaces: Object.keys(this.data.orgs).length,
+    });
     return this;
   }
 
@@ -348,35 +472,241 @@ export class StrataState {
     org.triggers = Array.isArray(org.triggers) ? org.triggers : [];
     org.businessActions = Array.isArray(org.businessActions) ? org.businessActions : [];
     org.workspaceSettings = validateWorkspaceSettings(org.workspaceSettings || {});
+    org.triggerEvents = Array.isArray(org.triggerEvents) ? org.triggerEvents : [];
+    org.executorRuns = Array.isArray(org.executorRuns) ? org.executorRuns : [];
+    org.connectorChannels = org.connectorChannels && typeof org.connectorChannels === 'object'
+      ? org.connectorChannels : {};
+    org.executorConfig = org.executorConfig && typeof org.executorConfig === 'object'
+      ? org.executorConfig : null;
+    org.toolSettings = org.toolSettings && typeof org.toolSettings === 'object'
+      ? org.toolSettings : {};
+    org.missionConcurrency = org.missionConcurrency && typeof org.missionConcurrency === 'object'
+      ? org.missionConcurrency : null;
     return org;
+  }
+
+  async _persistLocal(snapshot) {
+    const tmp = `${this.file}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf8');
+    await fs.rename(tmp, this.file);
+  }
+
+  async _persistMirror(snapshot) {
+    if (!this.supabase) return;
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
+          method: 'POST',
+          headers: this.headers({ Prefer: 'resolution=merge-duplicates' }),
+          body: JSON.stringify([{
+            id: STATE_ROW_ID, record: snapshot,
+            organization_id: null, updated_at: new Date().toISOString(),
+          }]),
+        });
+        if (res.ok) return;
+        lastError = new Error(`Supabase HTTP ${res.status}`);
+      } catch (err) {
+        lastError = err;
+      }
+      if (attempt < 3) await this._sleep(this.mirrorRetryDelayMs * attempt);
+    }
+    throw new Error(`Não foi possível persistir o estado no Supabase (${lastError?.message || 'erro desconhecido'}). Operação negada para não fingir que salvou.`);
+  }
+
+  // Requisição às tabelas via PostgREST (service_role). Erros são
+  // sanitizados: tabela + status, nunca corpo/segredo.
+  async _tablesRequest(table, pathSuffix, { method = 'GET', body, prefer, attempts = 1 } = {}) {
+    if (!this.supabase) {
+      throw new Error('Supabase não configurado para as tabelas próprias do estado.');
+    }
+    let lastError = null;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const res = await this.fetchImpl(
+          `${this.supabase.url}/rest/v1/${table}${pathSuffix}`,
+          {
+            method,
+            headers: this.headers(prefer ? { Prefer: prefer } : {}),
+            body: body === undefined ? undefined : JSON.stringify(body),
+            signal: this.tableTimeoutMs > 0
+              ? AbortSignal.timeout(this.tableTimeoutMs) : undefined,
+          },
+        );
+        if (res.ok) {
+          if (res.status === 204) return null;
+          try { return await res.json(); } catch { return null; }
+        }
+        lastError = new Error(`Tabela ${table}: Supabase HTTP ${res.status}`);
+        // 4xx (exceto 429) não melhora com retry.
+        if (res.status < 500 && res.status !== 429) break;
+      } catch (err) {
+        lastError = new Error(`Tabela ${table}: ${err.message}`);
+      }
+      if (attempt < attempts) await this._sleep(this.retryDelayMs * attempt);
+    }
+    throw lastError || new Error(`Tabela ${table}: erro desconhecido`);
+  }
+
+  async _fetchTableRows(table, { columns = '*', attempts = 1 } = {}) {
+    const order = TABLE_PRIMARY_KEYS[table].map((c) => `${c}.asc`).join(',');
+    const rows = [];
+    for (let offset = 0; ; offset += this.tablePageSize) {
+      const page = await this._tablesRequest(table,
+        `?select=${encodeURIComponent(columns)}&order=${encodeURIComponent(order)}`
+        + `&limit=${this.tablePageSize}&offset=${offset}`,
+        { attempts });
+      if (!Array.isArray(page)) {
+        throw new Error(`Tabela ${table}: resposta inesperada ao ler linhas.`);
+      }
+      rows.push(...page);
+      if (page.length < this.tablePageSize) return rows;
+    }
+  }
+
+  async _fetchAllTables({ columnsOnly = false, attempts = 1 } = {}) {
+    const out = {};
+    for (const table of STATE_TABLES) {
+      out[table] = await this._fetchTableRows(table, {
+        columns: columnsOnly ? TABLE_PRIMARY_KEYS[table].join(',') : '*',
+        attempts,
+      });
+    }
+    return out;
+  }
+
+  _postgrestEq(value) {
+    return `eq."${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+
+  // Sincroniza o retrato inteiro do estado nas 16 tabelas: valida
+  // antes de escrever, lê as identidades atuais, upsert em lote,
+  // apaga o que saiu do estado (remoções/truncamentos) e relê tudo
+  // para medir divergência de contagem e conteúdo. Sem transação
+  // entre tabelas (REST): falha no meio deixa cópia parcial — no
+  // shadow isso é logado/alertado e o próximo save regrava o retrato
+  // inteiro; no modo tables a operação é negada.
+  async _syncTables(snapshot, { attempts = 1 } = {}) {
+    const expected = normalizeRows(stateToRows(snapshot));
+    validateStateRows(expected);
+    const existing = await this._fetchAllTables({ columnsOnly: true, attempts });
+
+    for (const table of STATE_TABLES) {
+      const rows = expected[table];
+      const onConflict = TABLE_PRIMARY_KEYS[table].join(',');
+      for (let i = 0; i < rows.length; i += 500) {
+        await this._tablesRequest(table,
+          `?on_conflict=${encodeURIComponent(onConflict)}`,
+          {
+            method: 'POST',
+            body: rows.slice(i, i + 500),
+            prefer: 'resolution=merge-duplicates,return=minimal',
+            attempts,
+          });
+      }
+      const expectedIds = new Set(rows.map((row) => rowIdentity(table, row)));
+      for (const stale of existing[table]) {
+        if (expectedIds.has(rowIdentity(table, stale))) continue;
+        const filters = TABLE_PRIMARY_KEYS[table]
+          .map((column) => `${column}=${encodeURIComponent(this._postgrestEq(stale[column]))}`)
+          .join('&');
+        await this._tablesRequest(table, `?${filters}`,
+          { method: 'DELETE', prefer: 'return=minimal', attempts });
+      }
+    }
+
+    const actual = await this._fetchAllTables({ attempts });
+    const divergences = compareRows(expected, actual);
+    return { counts: countRows(expected), divergences };
+  }
+
+  async _shadowSave(snapshot) {
+    this._backendStatus.shadowRuns += 1;
+    try {
+      const { counts, divergences } = await this._syncTables(snapshot, { attempts: 1 });
+      this._backendStatus.lastShadowAt = new Date().toISOString();
+      this._backendStatus.lastCounts = counts;
+      this._backendStatus.lastDivergences = divergences;
+      if (divergences.length) {
+        this._backendStatus.shadowFailures += 1;
+        this._backendStatus.divergenceRuns += 1;
+        this._backendStatus.lastShadowOk = false;
+        const summary = divergences.map((d) =>
+          `${d.table} esperado=${d.expected} atual=${d.actual} faltantes=${d.missing} extras=${d.extra} alteradas=${d.changed}`)
+          .join('; ');
+        const err = new Error(`Divergência espelho × tabelas: ${summary}`);
+        const signature = createHash('sha256')
+          .update(JSON.stringify(divergences)).digest('hex').slice(0, 16);
+        this._backendFailure('state.shadow_divergence', err, {
+          rule: 'state_tables_divergence', severity: 'warning',
+          dedupeSuffix: signature,
+        });
+      } else {
+        this._backendStatus.lastShadowOk = true;
+        this.logger.info('state.shadow_ok', {
+          mode: this.backend,
+          rows: Object.values(counts).reduce((a, b) => a + b, 0),
+          divergences: 0,
+        });
+      }
+    } catch (err) {
+      // Shadow não é fonte: falha aqui nunca muda o resultado para o
+      // cliente — mas fica logada, contada e alertável.
+      this._backendStatus.shadowFailures += 1;
+      this._backendStatus.lastShadowAt = new Date().toISOString();
+      this._backendStatus.lastShadowOk = false;
+      this._backendFailure('state.shadow_failed', err,
+        { rule: 'state_tables_shadow_failed', severity: 'warning' });
+    }
   }
 
   async save() {
     const run = async () => {
-      const tmp = `${this.file}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-      await fs.rename(tmp, this.file);
-      if (!this.supabase) return;
-      let lastError = null;
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
+      // Retrato consistente: mutações durante a gravação entram no
+      // próximo save da fila, não metade neste e metade no outro.
+      const snapshot = structuredClone(this.data);
+
+      if (this.backend === 'tables') {
+        let result;
         try {
-          const res = await this.fetchImpl(`${this.supabase.url}/rest/v1/panel_missions?on_conflict=id`, {
-            method: 'POST',
-            headers: this.headers({ Prefer: 'resolution=merge-duplicates' }),
-            body: JSON.stringify([{
-              id: STATE_ROW_ID, record: this.data,
-              organization_id: null, updated_at: new Date().toISOString(),
-            }]),
-          });
-          if (res.ok) return;
-          lastError = new Error(`Supabase HTTP ${res.status}`);
+          result = await this._syncTables(snapshot, { attempts: 2 });
+          if (result.divergences.length) {
+            const summary = result.divergences.map((d) =>
+              `${d.table} esperado=${d.expected} atual=${d.actual} faltantes=${d.missing} extras=${d.extra} alteradas=${d.changed}`)
+              .join('; ');
+            throw new Error(`Divergência após gravar nas tabelas: ${summary}`);
+          }
         } catch (err) {
-          lastError = err;
+          this._backendStatus.lastTablesAt = new Date().toISOString();
+          this._backendStatus.lastTablesOk = false;
+          this._backendFailure('state.tables_save_failed', err,
+            { rule: 'state_tables_failed', severity: 'critical' });
+          throw new Error(`Não foi possível persistir o estado nas tabelas próprias (${err.message}). Operação negada: sem cair para o espelho velho.`);
         }
-        if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * attempt));
+        this._backendStatus.lastTablesAt = new Date().toISOString();
+        this._backendStatus.lastTablesOk = true;
+        this._backendStatus.lastCounts = result.counts;
+        this._backendStatus.lastDivergences = [];
+        // Backup de transição: arquivo local + espelho. A fonte
+        // (tabelas) já gravou; falha do backup é alertada e o
+        // próximo save regrava o retrato inteiro.
+        try {
+          await this._persistLocal(snapshot);
+          await this._persistMirror(snapshot);
+          this._backendStatus.lastBackupAt = new Date().toISOString();
+          this._backendStatus.lastBackupOk = true;
+        } catch (err) {
+          this._backendStatus.lastBackupAt = new Date().toISOString();
+          this._backendStatus.lastBackupOk = false;
+          this._backendFailure('state.tables_backup_failed', err,
+            { rule: 'state_tables_backup_failed', severity: 'critical' });
+        }
+        return;
       }
-      // Falhar fechado: quem chamou decide negar a operação.
-      throw new Error(`Não foi possível persistir o estado no Supabase (${lastError?.message || 'erro desconhecido'}). Operação negada para não fingir que salvou.`);
+
+      await this._persistLocal(snapshot);
+      await this._persistMirror(snapshot);
+      if (this.backend === 'tables-shadow') await this._shadowSave(snapshot);
     };
     this._saveQueue = this._saveQueue.then(run, run);
     return this._saveQueue;

@@ -445,12 +445,17 @@ origem da seleção muda.
   fail-closed, logs e webhook de conclusão assinado (HMAC-SHA256).
   Documentação com exemplos curl em `docs/API-INTEGRACAO.md` e no dashboard.
 - **Persistência do estado novo** (tipos, permissões, chaves, auditoria,
-  logs): arquivo local + espelho no Supabase do painel numa linha reservada
-  de `panel_missions` (`__strata_state__`, `organization_id` nulo — invisível
-  ao cliente pelo RLS, acessível só via service_role no servidor). Sem DDL
-  manual. A migração para tabelas próprias com RLS está preparada
-  (`painel-time-agentico/supabase-estrutura-v6-strata-state.sql` +
-  `src/state-tables.js`), ainda não aplicada — ver `docs/FASE1-PLATAFORMA.md`.
+  logs, automação de negócios): `STRATA_STATE_BACKEND` escolhe a fonte —
+  `mirror` (padrão: arquivo local + espelho JSON no Supabase do painel,
+  linha reservada de `panel_missions`, invisível ao cliente pelo RLS),
+  `tables-shadow` (lê do espelho; a cada gravação grava também nas 16
+  tabelas próprias com RLS e registra divergência/falha, sem efeito no
+  cliente) ou `tables` (tabelas são a fonte, espelho vira backup de
+  transição, falha nas tabelas fecha a operação). As tabelas foram
+  aplicadas em produção como cópia em 26/12/2026 (zero divergências,
+  espelho intacto); shadow/tables só ligam por variável no Render, na
+  ordem do `docs/RUNBOOK-TABELAS-RLS.md`. Estado do backend e última
+  divergência em `GET /observability` (`stateBackend.runtime`, Master).
 - **Limites honestos**: a `TEAM_API_KEY` legada tem escopo mínimo desde a
   v2.3.0 (notificar + ler missões legadas; ver `docs/FASE1-PLATAFORMA.md`),
   mas ainda existe para o conector de notificação — aposentadoria completa

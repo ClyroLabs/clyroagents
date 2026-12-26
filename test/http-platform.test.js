@@ -28,7 +28,7 @@ async function bootServer() {
       TEAM_API_KEY: '',
       SUPABASE_URL: '', SUPABASE_SERVICE_KEY: '',
       WHATSAPP_TOKEN: '', WHATSAPP_PHONE_NUMBER_ID: '', WHATSAPP_TO: '',
-      STRATA_STATE_BACKEND: 'tables',
+      STRATA_STATE_BACKEND: 'tables-shadow',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -59,12 +59,12 @@ async function call(base, method, route, { body, headers = {} } = {}) {
   return { status: res.status, json, text };
 }
 
-test('rotas novas da v2.5.0 respondem com as travas certas', async (t) => {
+test('rotas novas da v2.6.0 respondem com as travas certas', async (t) => {
   const { child, base } = await bootServer();
   t.after(() => child.kill('SIGKILL'));
 
   const health = await call(base, 'GET', '/health');
-  assert.equal(health.json.version, '2.5.0');
+  assert.equal(health.json.version, '2.6.0');
 
   // Onboarding/evals/memória/ferramentas/grafo/concorrência.
   const onboarding = await call(base, 'GET', '/onboarding');
@@ -105,8 +105,9 @@ test('rotas novas da v2.5.0 respondem com as travas certas', async (t) => {
 
   // Observabilidade: alertas só registro + flag de backend reportada.
   const observability = await call(base, 'GET', '/observability');
-  assert.equal(observability.json.stateBackend.requested, 'tables');
-  assert.equal(observability.json.stateBackend.effective, 'mirror');
+  assert.equal(observability.json.stateBackend.requested, 'tables-shadow');
+  assert.equal(observability.json.stateBackend.effective, 'tables-shadow');
+  assert.equal(observability.json.stateBackend.runtime.mode, 'tables-shadow');
   const alerts = await call(base, 'GET', '/observability/alerts');
   assert.equal(alerts.status, 200);
   assert.match(alerts.json.note, /nenhum alerta externo/);
