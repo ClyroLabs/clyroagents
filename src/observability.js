@@ -102,6 +102,6 @@ export function healthSummary({
     errorsLastHour: errors.countSince(60 * 60 * 1000),
     features: ['agents-dashboard', 'agent-types-crud', 'user-permissions',
       'api-keys', 'integration-api-v1', 'webhooks', 'persona-copilot',
-      'mission-automation', 'observability', 'team-key-scoped'],
+      'mission-automation', 'observability', 'team-key-scoped', 'business-automation', 'workspace-settings'],
   };
 }

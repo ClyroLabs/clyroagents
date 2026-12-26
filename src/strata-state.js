@@ -20,6 +20,10 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { isPrivateHost } from './config.js';
 import { DEFAULT_AUTOMATION_RULES, validateAutomationRules } from './automation.js';
 import { logger, errorLog } from './observability.js';
+import {
+  validateConnectorInput, validateTriggerInput, validateActionInput,
+  validateWorkspaceSettings, DEFAULT_WORKSPACE_SETTINGS, BUSINESS_TEMPLATES,
+} from './business-automation.js';
 
 export const STATE_ROW_ID = '__strata_state__';
 
@@ -31,13 +35,19 @@ export const USER_PERMISSIONS = [
   'missions:create', 'missions:read', 'missions:approve', 'missions:reject',
   'agents:manage', 'permissions:manage', 'api_keys:manage',
   'repo:read', 'repo:write', 'supabase:read', 'supabase:write', 'deploy', 'messages:send',
+  'business:manage', 'business:approve',
 ];
 // Operador sem matriz customizada: usa o painel, mas NÃO aprova/publica
 // (publicação é o sim do Master/Bruno), não gerencia agentes/chaves.
 export const OPERATOR_DEFAULT_PERMISSIONS = [
   'missions:create', 'missions:read', 'missions:reject', 'repo:read',
 ];
-export const API_SCOPES = ['missions:create', 'missions:read', 'agents:read', 'missions:approve'];
+// notify:send: chave escopada pode pedir o aviso WhatsApp ao dono via
+// POST /api/v1/notify/whatsapp — é o caminho para aposentar a
+// TEAM_API_KEY legada sem quebrar a notificação viva (transição:
+// legada/Master continuam aceitos na rota antiga; ver
+// docs/RUNBOOK-APOSENTAR-TEAM-KEY.md).
+export const API_SCOPES = ['missions:create', 'missions:read', 'agents:read', 'missions:approve', 'notify:send'];
 
 // git é ferramenta de escrita/operação: nunca só com repo:read.
 const READ_TOOLS = ['list_files', 'read_file'];
@@ -87,6 +97,8 @@ function emptyOrg(now) {
     audit: [],
     apiLogs: [],
     automationRules: { ...DEFAULT_AUTOMATION_RULES },
+    connectors: [], triggers: [], businessActions: [],
+    workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
   };
 }
 
@@ -332,6 +344,10 @@ export class StrataState {
     org.audit = org.audit || [];
     org.apiLogs = org.apiLogs || [];
     org.automationRules = validateAutomationRules(org.automationRules || {});
+    org.connectors = Array.isArray(org.connectors) ? org.connectors : [];
+    org.triggers = Array.isArray(org.triggers) ? org.triggers : [];
+    org.businessActions = Array.isArray(org.businessActions) ? org.businessActions : [];
+    org.workspaceSettings = validateWorkspaceSettings(org.workspaceSettings || {});
     return org;
   }
 
@@ -464,6 +480,150 @@ export class StrataState {
       `enabled=${rules.enabled} publish=${rules.autoApprovePublish} retry=${rules.autoRetry} maxAttemptsPerDay=${rules.maxAttemptsPerDay}`);
     await this.save();
     return rules;
+  }
+
+  // ----- automação para negócios (configuração + aprovação humana) -----
+  // Aprovar ação NÃO envia: executor de conector é peça separada e
+  // provada; até lá a ação aprovada aguarda executor, auditada.
+  workspaceSettings(orgId) { return { ...this.org(orgId).workspaceSettings }; }
+
+  async setWorkspaceSettings(orgId, input, actor) {
+    const settings = validateWorkspaceSettings(input || {}, this.org(orgId).workspaceSettings);
+    this.org(orgId).workspaceSettings = settings;
+    this.audit(orgId, actor, 'workspace_settings.update', null,
+      `provider=${settings.llmProvider || '-'} model=${settings.llmModel || '-'} budgetMission=${settings.tokenBudgetPerMission} budgetDay=${settings.tokenBudgetPerDay} approval=${settings.requireApprovalForExternalActions}`);
+    await this.save();
+    return settings;
+  }
+
+  listConnectors(orgId) { return this.org(orgId).connectors; }
+  listTriggers(orgId) { return this.org(orgId).triggers; }
+  listBusinessActions(orgId, status = '') {
+    const all = this.org(orgId).businessActions;
+    return status ? all.filter((a) => a.status === status) : all;
+  }
+  businessTemplates() { return BUSINESS_TEMPLATES; }
+
+  async createConnector(orgId, input, actor) {
+    const data = validateConnectorInput(input || {});
+    const now = new Date().toISOString();
+    const record = {
+      id: randomUUID(), name: data.name, type: data.type,
+      enabled: data.enabled === true, // nasce desligado salvo pedido explícito
+      requiresApproval: data.requiresApproval !== false,
+      config: data.config || {}, createdAt: now, updatedAt: now,
+      createdBy: actor?.email || actor?.type || null,
+    };
+    this.org(orgId).connectors.push(record);
+    this.audit(orgId, actor, 'connector.create', record.id, `${record.type}:${record.name} enabled=${record.enabled}`);
+    await this.save();
+    return record;
+  }
+
+  async updateConnector(orgId, id, input, actor) {
+    const record = this.org(orgId).connectors.find((c) => c.id === id);
+    if (!record) { const e = new Error('Conector não encontrado.'); e.status = 404; throw e; }
+    Object.assign(record, validateConnectorInput(input || {}, { partial: true }),
+      { updatedAt: new Date().toISOString() });
+    this.audit(orgId, actor, 'connector.update', record.id,
+      `${record.type}:${record.name} enabled=${record.enabled} approval=${record.requiresApproval}`);
+    await this.save();
+    return record;
+  }
+
+  async removeConnector(orgId, id, actor) {
+    const org = this.org(orgId);
+    const record = org.connectors.find((c) => c.id === id);
+    if (!record) { const e = new Error('Conector não encontrado.'); e.status = 404; throw e; }
+    org.connectors = org.connectors.filter((c) => c.id !== id);
+    this.audit(orgId, actor, 'connector.delete', id, `${record.type}:${record.name}`);
+    await this.save();
+    return record;
+  }
+
+  async createTrigger(orgId, input, actor) {
+    const data = validateTriggerInput(input || {});
+    const now = new Date().toISOString();
+    const record = {
+      id: randomUUID(), name: data.name, type: data.type,
+      event: data.event || '', schedule: data.schedule || '',
+      agentTypeId: data.agentTypeId || '', connectorId: data.connectorId || '',
+      instructions: data.instructions || '',
+      enabled: data.enabled === true, createdAt: now, updatedAt: now,
+      createdBy: actor?.email || actor?.type || null,
+    };
+    this.org(orgId).triggers.push(record);
+    this.audit(orgId, actor, 'trigger.create', record.id, `${record.type}:${record.name} enabled=${record.enabled}`);
+    await this.save();
+    return record;
+  }
+
+  async updateTrigger(orgId, id, input, actor) {
+    const record = this.org(orgId).triggers.find((t) => t.id === id);
+    if (!record) { const e = new Error('Gatilho não encontrado.'); e.status = 404; throw e; }
+    Object.assign(record, validateTriggerInput(input || {}, { partial: true }),
+      { updatedAt: new Date().toISOString() });
+    this.audit(orgId, actor, 'trigger.update', record.id, `${record.type}:${record.name} enabled=${record.enabled}`);
+    await this.save();
+    return record;
+  }
+
+  async removeTrigger(orgId, id, actor) {
+    const org = this.org(orgId);
+    const record = org.triggers.find((t) => t.id === id);
+    if (!record) { const e = new Error('Gatilho não encontrado.'); e.status = 404; throw e; }
+    org.triggers = org.triggers.filter((t) => t.id !== id);
+    this.audit(orgId, actor, 'trigger.delete', id, `${record.type}:${record.name}`);
+    await this.save();
+    return record;
+  }
+
+  async instantiateTemplate(orgId, templateId, actor) {
+    const template = BUSINESS_TEMPLATES.find((t) => t.id === templateId);
+    if (!template) { const e = new Error('Template não encontrado.'); e.status = 404; throw e; }
+    const connector = await this.createConnector(orgId,
+      { ...template.connector, enabled: false, requiresApproval: true }, actor);
+    const trigger = await this.createTrigger(orgId,
+      { ...template.trigger, connectorId: connector.id, enabled: false }, actor);
+    this.audit(orgId, actor, 'business_template.instantiate', template.id, template.name);
+    await this.save();
+    return { template, connector, trigger };
+  }
+
+  async proposeBusinessAction(orgId, input, actor) {
+    const data = validateActionInput(input || {});
+    if (data.connectorId && !this.org(orgId).connectors.some((c) => c.id === data.connectorId)) {
+      const e = new Error('Conector da ação não encontrado neste workspace.'); e.status = 404; throw e;
+    }
+    const record = {
+      id: randomUUID(), ...data, status: 'pending_approval',
+      proposedAt: new Date().toISOString(),
+      proposedBy: actor?.email || actor?.type || null,
+      decidedAt: null, decidedBy: null, decisionNote: '',
+    };
+    this.org(orgId).businessActions.unshift(record);
+    this.org(orgId).businessActions = this.org(orgId).businessActions.slice(0, 500);
+    this.audit(orgId, actor, 'business_action.propose', record.id, `${record.type}: ${record.summary}`);
+    await this.save();
+    return record;
+  }
+
+  async decideBusinessAction(orgId, id, decision, actor, note = '') {
+    const record = this.org(orgId).businessActions.find((a) => a.id === id);
+    if (!record) { const e = new Error('Ação não encontrada.'); e.status = 404; throw e; }
+    if (record.status !== 'pending_approval') {
+      const e = new Error(`Ação já decidida (${record.status}); decisão não é reaberta.`); e.status = 409; throw e;
+    }
+    if (!['approve', 'reject', 'cancel'].includes(decision)) throw new Error('Decisão inválida: approve, reject ou cancel.');
+    record.status = decision === 'approve' ? 'approved_awaiting_executor'
+      : decision === 'reject' ? 'rejected' : 'cancelled';
+    record.decidedAt = new Date().toISOString();
+    record.decidedBy = actor?.email || actor?.type || null;
+    record.decisionNote = String(note || '').slice(0, 500);
+    this.audit(orgId, actor, `business_action.${decision}`, record.id,
+      `${record.type}: ${record.summary}${decision === 'approve' ? ' (aprovada; nenhum envio feito — aguarda executor provado)' : ''}`);
+    await this.save();
+    return record;
   }
 
   // ----- permissões por usuário -----

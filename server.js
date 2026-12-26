@@ -22,9 +22,25 @@
 //   GET  /api-keys, POST /api-keys, DELETE /api-keys/:id (api_keys:manage)
 //   GET  /api-keys/logs, GET /audit
 //   POST /copilot/persona          → copiloto sugere persona (não cria nada)
+//   GET|PUT /settings              → configurações do workspace (LLM, tetos)
+//   /business/connectors|triggers  → CRUD de conectores/gatilhos (business:manage)
+//   GET /business/templates, POST /business/templates/:id/instantiate
+//   /business/actions              → propor ação; aprovar NÃO envia nada
+//                                    (aguarda executor provado)
+//   POST /business/triggers/:id/fire, /business/events,
+//        /business/triggers/evaluate-due → motor de gatilhos (cria ação
+//                                    pendente; idempotente; nunca envia)
+//   /business/executor[/run|/runs], POST /business/connectors/:id/channel
+//                                 → executor dry-run atrás de flag+canal provado
+//   GET /observability[/alerts]   → alertas só registro (Master)
+//   GET /onboarding, GET /evals, POST /memory/search (TF-IDF local)
+//   /tools[/:id/run]              → ferramentas; externas desligadas/sem rede
+//   /platform/task-graph/validate, /platform/concurrency (fila serial)
 //
 // API de integração (chave própria strata_live_…, escopos, rate limit):
 //   POST /api/v1/missions, GET /api/v1/missions, GET /api/v1/missions/:id
+//   POST /api/v1/notify/whatsapp  → aviso ao dono com escopo notify:send
+//                                    (caminho p/ aposentar a TEAM_API_KEY)
 //   GET  /api/v1/agents, POST /api/v1/missions/:id/approve (escopo próprio)
 //   Webhook de conclusão opcional, assinado HMAC-SHA256.
 //
@@ -57,8 +73,25 @@ import { notifyEscalation, notifyOwnerWhatsApp } from './src/notify.js';
 import { missionVisible as missionVisibleFor } from './src/mission-visibility.js';
 import { teamKeyActor, openDevActor, actorHasPermission } from './src/team-key.js';
 import { logger, errorLog, healthSummary } from './src/observability.js';
+import { fireTrigger, dispatchEvent, runDueTriggers } from './src/trigger-engine.js';
+import {
+  executorStatus, setExecutorConfig, markChannelProven, runExecutor,
+} from './src/connector-executor.js';
+import { searchMemories } from './src/semantic-memory.js';
+import { alertLog } from './src/alerts.js';
+import { listTools, setToolConfig, runTool } from './src/tool-registry.js';
+import {
+  validateTaskGraph, topologicalOrder, readyNodes, planWaves,
+  ensureConcurrency, setConcurrencyConfig, MISSION_CONCURRENCY_HARD_CAP,
+} from './src/task-graph.js';
+import { runEvals, DEFAULT_EVAL_CASES, formatEvalReport } from './src/evals.js';
+import { buildOnboardingChecklist } from './src/onboarding.js';
+import { resolveStateBackend } from './src/state-backend.js';
 
-const VERSION = '2.3.0';
+const VERSION = '2.5.0';
+// Flag só lida/reportada: backend efetivo continua o espelho até as
+// tabelas próprias serem provadas (src/state-backend.js).
+const STATE_BACKEND = resolveStateBackend();
 const STARTED_AT_MS = Date.now();
 
 let config;
@@ -601,11 +634,13 @@ const server = http.createServer(async (req, res) => {
         }
         // Rate limit fail-closed por chave; criar missão tem teto menor.
         const isCreate = req.method === 'POST' && parts[2] === 'missions' && parts.length === 3;
-        const limit = isCreate
+        const isNotify = req.method === 'POST' && parts[2] === 'notify'
+          && parts[3] === 'whatsapp' && parts.length === 4;
+        const limit = (isCreate || isNotify)
           ? Math.min(10, actor.apiKey.rateLimitPerMin || 60)
           : (actor.apiKey.rateLimitPerMin || 60);
         const rate = apiRateLimiter.check(
-          `${actor.apiKeyId}:${isCreate ? 'create' : 'read'}`, limit);
+          `${actor.apiKeyId}:${isCreate || isNotify ? 'create' : 'read'}`, limit);
         if (!rate.ok) {
           throw Object.assign(new Error(
             `Limite de requisições da chave atingido (${limit}/min). Tente de novo em ${rate.retryAfterSec}s.`,
@@ -647,6 +682,25 @@ const server = http.createServer(async (req, res) => {
           status = 200;
           return sendJson(req, res, status, publicMission(record),
             { 'X-RateLimit-Remaining': String(rate.remaining) });
+        }
+        // Aviso WhatsApp ao dono com chave escopada (notify:send):
+        // caminho para aposentar a TEAM_API_KEY sem quebrar a
+        // notificação viva. Destino é sempre o número configurado no
+        // servidor, nunca um número do corpo — igual à rota legada.
+        if (isNotify) {
+          requirePerm(actor, 'notify:send', 'pedir aviso no WhatsApp ao dono');
+          let body = {};
+          try { body = await readBody(req); } catch { /* corpo opcional */ }
+          const result = await notifyOwnerWhatsApp(config, {
+            title: String(body.title || '').slice(0, 200),
+            summary: String(body.summary || '').slice(0, 500),
+            text: String(body.text || '').slice(0, 4000),
+          });
+          state.audit(actor.orgId, actor, 'notify.whatsapp', null,
+            `sent=${result.sent} via=api-key${result.reason ? ' reason=' + result.reason : ''}`);
+          state.saveSoon();
+          status = result.sent ? 200 : 502;
+          return sendJson(req, res, status, result);
         }
         if (req.method === 'POST' && parts[2] === 'missions' && parts.length === 5 && parts[4] === 'approve') {
           requirePerm(actor, 'missions:approve', 'aprovar/publicar missão');
@@ -696,17 +750,56 @@ const server = http.createServer(async (req, res) => {
       if (!(actor.type === 'panel' && actor.role === 'master') && !actor.openDev) {
         throw Object.assign(new Error('Só o Master do painel vê a observabilidade.'), { status: 403 });
       }
+      const health = healthSummary({
+        version: VERSION, provider: config.llm.provider, model: config.llm.model,
+        stateLoaded: state.loaded, missionsLoaded: store.loaded,
+        missions: [...store.missions.values()],
+        supabaseConfigured: Boolean(config.supabase.url && config.supabase.serviceKey),
+        teamKeyConfigured: Boolean(config.teamApiKey),
+        startedAtMs: STARTED_AT_MS,
+      });
+      // Alertas: só registro consultável, nenhum envio externo.
+      alertLog.evaluateAndRecord({
+        errors: errorLog.list(100), missions: [...store.missions.values()], health,
+      });
       return sendJson(req, res, 200, {
-        health: healthSummary({
+        health,
+        recentErrors: errorLog.list(50),
+        alerts: { summary: alertLog.summary(), open: alertLog.list({ status: 'open' }) },
+        stateBackend: STATE_BACKEND,
+      });
+    }
+
+    // Alertas de observabilidade (registro/fila; sem envio externo).
+    if (parts[0] === 'observability' && parts[1] === 'alerts') {
+      if (!(actor.type === 'panel' && actor.role === 'master') && !actor.openDev) {
+        throw Object.assign(new Error('Só o Master do painel vê os alertas.'), { status: 403 });
+      }
+      if (req.method === 'GET' && parts.length === 2) {
+        const health = healthSummary({
           version: VERSION, provider: config.llm.provider, model: config.llm.model,
           stateLoaded: state.loaded, missionsLoaded: store.loaded,
           missions: [...store.missions.values()],
           supabaseConfigured: Boolean(config.supabase.url && config.supabase.serviceKey),
           teamKeyConfigured: Boolean(config.teamApiKey),
           startedAtMs: STARTED_AT_MS,
-        }),
-        recentErrors: errorLog.list(50),
-      });
+        });
+        alertLog.evaluateAndRecord({
+          errors: errorLog.list(100), missions: [...store.missions.values()], health,
+        });
+        return sendJson(req, res, 200, {
+          summary: alertLog.summary(),
+          alerts: alertLog.list({ status: url.searchParams.get('status') || '' }),
+          note: 'Alertas são só registro consultável; nenhum alerta externo é enviado.',
+        });
+      }
+      if (req.method === 'POST' && parts.length === 4 && parts[3] === 'ack') {
+        const alert = alertLog.acknowledge(parts[2], actor);
+        state.audit(actor.orgId, actor, 'observability.alert_ack', alert.id, alert.rule);
+        state.saveSoon();
+        return sendJson(req, res, 200, { alert });
+      }
+      throw Object.assign(new Error('Rota de alertas não encontrada.'), { status: 404 });
     }
 
     // Aviso WhatsApp ao dono (aprovação de disparo AI Sales etc.):
@@ -775,6 +868,285 @@ const server = http.createServer(async (req, res) => {
         await automationSweep();
         return sendJson(req, res, 200, { evaluated: results.length, results });
       }
+    }
+
+    // ----- configurações do workspace + automação para negócios -----
+    // Configurável sem código; aprovar ação de negócio não envia nada
+    // (executor de conector é peça separada, provada e autorizada).
+    if (parts[0] === 'settings' && parts.length === 1) {
+      if (req.method === 'GET') {
+        requirePerm(actor, 'missions:read', 'ver as configurações do workspace');
+        return sendJson(req, res, 200, { settings: state.workspaceSettings(actor.orgId) });
+      }
+      if (req.method === 'PUT') {
+        if (actor.role !== 'master') requirePerm(actor, 'business:manage', 'editar as configurações do workspace');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        try {
+          const settings = await state.setWorkspaceSettings(actor.orgId, body.settings || body, actor);
+          return sendJson(req, res, 200, { settings });
+        } catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      }
+    }
+    if (parts[0] === 'business') {
+      const body400 = async () => readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+      const wrap = async (fn, status = 200) => {
+        try { return sendJson(req, res, status, await fn()); }
+        catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      };
+      if (parts[1] === 'templates' && req.method === 'GET' && parts.length === 2) {
+        requirePerm(actor, 'missions:read', 'ver templates de automação');
+        return sendJson(req, res, 200, { templates: state.businessTemplates() });
+      }
+      if (parts[1] === 'templates' && req.method === 'POST' && parts.length === 4 && parts[3] === 'instantiate') {
+        requirePerm(actor, 'business:manage', 'instanciar template de automação');
+        return wrap(async () => state.instantiateTemplate(actor.orgId, parts[2], actor), 201);
+      }
+      const org = state.org(actor.orgId);
+      const audit = (action, target, detail) => state.audit(actor.orgId, actor, action, target, detail);
+      // Motor de gatilhos: disparar cria ação pendente de aprovação;
+      // nunca envia. Webhook aqui é disparo autenticado (business:manage),
+      // não endpoint público — webhook externo assinado é passo futuro.
+      if (parts[1] === 'triggers' && req.method === 'POST' && parts.length === 3 && parts[2] === 'evaluate-due') {
+        requirePerm(actor, 'business:manage', 'varrer gatilhos schedule vencidos');
+        return wrap(async () => {
+          const result = runDueTriggers(org, { actor, audit });
+          await state.save();
+          return result;
+        });
+      }
+      if (parts[1] === 'triggers' && req.method === 'POST' && parts.length === 4 && parts[3] === 'fire') {
+        requirePerm(actor, 'business:manage', 'disparar gatilho');
+        const body = await body400();
+        return wrap(async () => {
+          const result = fireTrigger(org, parts[2], {
+            eventKey: body.eventKey || body.event_key || '',
+            payload: body.payload || {}, actor, audit,
+          });
+          await state.save();
+          return { ...result, sent: false };
+        }, 201);
+      }
+      if (parts[1] === 'events' && req.method === 'POST' && parts.length === 2) {
+        requirePerm(actor, 'business:manage', 'disparar evento de automação');
+        const body = await body400();
+        return wrap(async () => {
+          const result = dispatchEvent(org, body.event, {
+            eventKey: body.eventKey || body.event_key || '',
+            payload: body.payload || {}, actor, audit,
+          });
+          await state.save();
+          return { ...result, sent: false };
+        }, 201);
+      }
+      // Executor de conector (dry-run): travas de flag/canal provado;
+      // simula e registra, sent=false sempre nesta versão.
+      if (parts[1] === 'executor') {
+        if (req.method === 'GET' && parts.length === 2) {
+          requirePerm(actor, 'missions:read', 'ver o executor de conectores');
+          return sendJson(req, res, 200, { executor: executorStatus(org) });
+        }
+        if (req.method === 'GET' && parts.length === 3 && parts[2] === 'runs') {
+          requirePerm(actor, 'missions:read', 'ver execuções simuladas');
+          executorStatus(org); // garante coleções
+          return sendJson(req, res, 200, { runs: org.executorRuns.slice(0, 100), sent: false });
+        }
+        if (req.method === 'PUT' && parts.length === 2) {
+          requirePerm(actor, 'business:manage', 'configurar o executor de conectores');
+          const body = await body400();
+          return wrap(async () => {
+            const config2 = setExecutorConfig(org, body, actor);
+            audit('executor.config_update', null,
+              `enabled=${config2.enabled} mode=${config2.mode} batchLimit=${config2.batchLimit} maxFailures=${config2.maxFailures}`);
+            await state.save();
+            return { executor: executorStatus(org) };
+          });
+        }
+        if (req.method === 'POST' && parts.length === 3 && parts[2] === 'run') {
+          requirePerm(actor, 'business:approve', 'rodar o executor (dry-run) sobre ações aprovadas');
+          const body = await readBody(req).catch(() => ({}));
+          return wrap(async () => {
+            const report = runExecutor(org, { limit: body.limit, actor, audit });
+            await state.save();
+            return { report };
+          });
+        }
+        throw Object.assign(new Error('Rota de executor não encontrada.'), { status: 404 });
+      }
+      if (parts[1] === 'connectors' && req.method === 'POST' && parts.length === 4 && parts[3] === 'channel') {
+        requirePerm(actor, 'business:manage', 'marcar canal de conector como provado');
+        const body = await body400();
+        return wrap(async () => {
+          const channel = markChannelProven(org, parts[2],
+            { proven: body.proven === true, note: body.note || '' }, actor);
+          audit('connector.channel_proven', parts[2],
+            `proven=${channel.proven}${channel.note ? ' ' + channel.note : ''} (registro de decisão; nenhum envio ligado)`);
+          await state.save();
+          return { channel, sent: false };
+        });
+      }
+      const crud = {
+        connectors: ['listConnectors', 'createConnector', 'updateConnector', 'removeConnector', 'connectors', 'connector'],
+        triggers: ['listTriggers', 'createTrigger', 'updateTrigger', 'removeTrigger', 'triggers', 'trigger'],
+      }[parts[1]];
+      if (crud) {
+        const [list, create, update, remove, plural, singular] = crud;
+        if (req.method === 'GET' && parts.length === 2) {
+          requirePerm(actor, 'missions:read', `ver ${plural}`);
+          return sendJson(req, res, 200, { [plural]: state[list](actor.orgId) });
+        }
+        requirePerm(actor, 'business:manage', `gerenciar ${plural}`);
+        if (req.method === 'POST' && parts.length === 2) {
+          const body = await body400();
+          return wrap(async () => ({ [singular]: await state[create](actor.orgId, body, actor) }), 201);
+        }
+        if (req.method === 'PATCH' && parts.length === 3) {
+          const body = await body400();
+          return wrap(async () => ({ [singular]: await state[update](actor.orgId, parts[2], body, actor) }));
+        }
+        if (req.method === 'DELETE' && parts.length === 3) {
+          return wrap(async () => { const r = await state[remove](actor.orgId, parts[2], actor); return { deleted: r.id, name: r.name }; });
+        }
+      }
+      if (parts[1] === 'actions') {
+        if (req.method === 'GET' && parts.length === 2) {
+          requirePerm(actor, 'missions:read', 'ver ações de negócio');
+          return sendJson(req, res, 200, {
+            actions: state.listBusinessActions(actor.orgId, url.searchParams.get('status') || ''),
+          });
+        }
+        if (req.method === 'POST' && parts.length === 2) {
+          requirePerm(actor, 'missions:create', 'propor ação de negócio');
+          const body = await body400();
+          return wrap(async () => ({ action: await state.proposeBusinessAction(actor.orgId, body, actor) }), 201);
+        }
+        if (req.method === 'POST' && parts.length === 4 && ['approve', 'reject', 'cancel'].includes(parts[3])) {
+          requirePerm(actor, 'business:approve', 'decidir ação de negócio');
+          const body = await readBody(req).catch(() => ({}));
+          return wrap(async () => ({
+            action: await state.decideBusinessAction(actor.orgId, parts[2], parts[3], actor, body.note || ''),
+            sent: false,
+            note: parts[3] === 'approve'
+              ? 'Aprovada e auditada. Nenhum envio foi feito: aguarda executor de conector provado.'
+              : 'Decisão registrada e auditada. Nenhum envio foi feito.',
+          }));
+        }
+      }
+      throw Object.assign(new Error('Rota de automação de negócio não encontrada.'), { status: 404 });
+    }
+
+
+    // ----- onboarding guiado (estado derivado, sem dado inventado) -----
+    if (req.method === 'GET' && url.pathname === '/onboarding') {
+      requirePerm(actor, 'missions:read', 'ver o onboarding do workspace');
+      const org = state.org(actor.orgId);
+      return sendJson(req, res, 200, {
+        onboarding: buildOnboardingChecklist({
+          settings: state.workspaceSettings(actor.orgId),
+          agentTypes: state.listAgentTypes(actor.orgId),
+          connectors: org.connectors || [], triggers: org.triggers || [],
+          missions: visibleMissions(actor, true).map((m) => store.get(m.id)).filter(Boolean),
+          apiKeys: org.apiKeys || [],
+        }),
+      });
+    }
+
+    // ----- evals determinísticas (sem LLM real) -----
+    if (req.method === 'GET' && url.pathname === '/evals') {
+      requirePerm(actor, 'missions:read', 'ver as evals determinísticas');
+      const report = runEvals(DEFAULT_EVAL_CASES);
+      return sendJson(req, res, 200, { report, summary: formatEvalReport(report) });
+    }
+
+    // ----- memória semântica local (TF-IDF, sem serviço externo) -----
+    if (req.method === 'POST' && url.pathname === '/memory/search') {
+      requirePerm(actor, 'missions:read', 'buscar na memória semântica local');
+      const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+      const docs = body.memories || body.docs || [];
+      if (!Array.isArray(docs) || docs.length > 1000) {
+        throw Object.assign(new Error('Campo memories deve ser lista de até 1000 itens.'), { status: 400 });
+      }
+      return sendJson(req, res, 200, {
+        provider: 'tfidf-local', external: false,
+        results: searchMemories(docs, body.query || '', {
+          topK: body.topK || 8, repoUrl: body.repo_url || '',
+        }),
+      });
+    }
+
+    // ----- ferramentas além de código (externas nascem desligadas) -----
+    if (parts[0] === 'tools') {
+      const org = state.org(actor.orgId);
+      if (req.method === 'GET' && parts.length === 1) {
+        requirePerm(actor, 'missions:read', 'ver o registro de ferramentas');
+        return sendJson(req, res, 200, { tools: listTools(org) });
+      }
+      if (req.method === 'PUT' && parts.length === 2) {
+        requirePerm(actor, 'agents:manage', 'configurar ferramentas por agente');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        try {
+          const tool = setToolConfig(org, parts[1], body, actor);
+          state.audit(actor.orgId, actor, 'tool.config_update', tool.id,
+            `enabled=${tool.enabled} allowedAgentTypes=${tool.allowedAgentTypes.join(',') || '(todos com permissão)'}`);
+          await state.save();
+          return sendJson(req, res, 200, { tool });
+        } catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      }
+      if (req.method === 'POST' && parts.length === 3 && parts[2] === 'run') {
+        requirePerm(actor, 'missions:create', 'executar ferramenta local segura');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        let agentType = null;
+        if (body.agentTypeId || body.agent_type_id) {
+          agentType = state.getAgentType(actor.orgId, String(body.agentTypeId || body.agent_type_id));
+          if (!agentType) throw Object.assign(new Error('agentTypeId não encontrado neste workspace.'), { status: 404 });
+        }
+        try {
+          const result = runTool(org, parts[1], body.input || body, { agentType });
+          state.audit(actor.orgId, actor, 'tool.run', parts[1],
+            agentType ? `agente=${agentType.id}` : 'usuário do painel');
+          state.saveSoon();
+          return sendJson(req, res, 200, { result });
+        } catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      }
+      throw Object.assign(new Error('Rota de ferramentas não encontrada.'), { status: 404 });
+    }
+
+    // ----- grafo de tarefas + concorrência (fila atual continua serial) -----
+    if (parts[0] === 'platform') {
+      const org = state.org(actor.orgId);
+      if (req.method === 'POST' && parts[1] === 'task-graph' && parts[2] === 'validate' && parts.length === 3) {
+        requirePerm(actor, 'missions:read', 'validar grafo de tarefas');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        try {
+          const validation = validateTaskGraph(body.nodes || []);
+          return sendJson(req, res, 200, {
+            ...validation,
+            order: validation.valid ? topologicalOrder(body.nodes || []) : [],
+            waves: validation.valid ? planWaves(body.nodes || []) : [],
+            ready: validation.valid ? readyNodes(body.nodes || [], body.completedIds || []) : [],
+          });
+        } catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      }
+      if (parts[1] === 'concurrency' && parts.length === 2 && req.method === 'GET') {
+        requirePerm(actor, 'missions:read', 'ver a configuração de concorrência');
+        return sendJson(req, res, 200, {
+          concurrency: ensureConcurrency(org),
+          hardCap: MISSION_CONCURRENCY_HARD_CAP,
+          queue: 'serial',
+          note: 'Configuração registrada; a fila de missões continua serial (1 por vez) até o paralelismo ser autorizado e provado.',
+        });
+      }
+      if (parts[1] === 'concurrency' && parts.length === 2 && req.method === 'PUT') {
+        if (actor.role !== 'master') requirePerm(actor, 'permissions:manage', 'configurar a concorrência de missões');
+        const body = await readBody(req).catch((err) => { throw Object.assign(err, { status: 400 }); });
+        try {
+          const concurrency = setConcurrencyConfig(org, body, actor);
+          state.audit(actor.orgId, actor, 'platform.concurrency_update', null,
+            `maxConcurrentMissions=${concurrency.maxConcurrentMissions} (fila continua serial nesta versão)`);
+          await state.save();
+          return sendJson(req, res, 200, { concurrency, queue: 'serial' });
+        } catch (err) { throw Object.assign(err, { status: err.status || 400 }); }
+      }
+      throw Object.assign(new Error('Rota de plataforma não encontrada.'), { status: 404 });
     }
 
     // ----- tipos de agente (dashboard) -----
@@ -1013,12 +1385,16 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+if (STATE_BACKEND.warning) logger.warn('state.backend_flag', { warning: STATE_BACKEND.warning });
+
 server.listen(config.port, config.host, () => {
   logger.info('server.started', {
     version: VERSION, host: config.host, port: config.port,
     provider: config.llm.provider, model: config.llm.model,
     supabasePersistence: Boolean(config.supabase.url && config.supabase.serviceKey),
     scopedLegacyAuth: Boolean(config.teamApiKey),
+    stateBackendRequested: STATE_BACKEND.requested,
+    stateBackendEffective: STATE_BACKEND.effective,
     panelLogin: Boolean(config.supabase.url),
     openDev: Boolean(config.allowOpenDev),
     missionTimeoutMs: config.missionTimeoutMs, execTimeoutMs: config.execTimeoutMs,

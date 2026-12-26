@@ -50,6 +50,7 @@ export function openDevActor() {
       'missions:create', 'missions:read', 'missions:approve', 'missions:reject',
       'agents:manage', 'permissions:manage', 'api_keys:manage',
       'repo:read', 'repo:write', 'supabase:read', 'supabase:write', 'deploy', 'messages:send',
+      'business:manage', 'business:approve',
     ],
     openDev: true,
   };

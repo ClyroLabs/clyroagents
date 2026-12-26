@@ -1,7 +1,9 @@
 // Mapeamento estado do Strata ↔ tabelas próprias (fase 1, item 2).
 //
 // Hoje o estado (tipos de agente, permissões, chaves de API, auditoria,
-// logs, regras de automação) vive num espelho JSON numa linha reservada
+// logs, regras de automação e — desde a v2.4.0 — conectores, gatilhos,
+// ações de negócio e configurações do workspace) vive num espelho JSON
+// numa linha reservada
 // de panel_missions (__strata_state__). A migração para tabelas próprias
 // com RLS está preparada em
 // painel-time-agentico/supabase-estrutura-v6-strata-state.sql e NÃO foi
@@ -20,10 +22,19 @@ export const STATE_TABLES = [
   'strata_audit_log',
   'strata_api_logs',
   'strata_automation_rules',
+  'strata_business_connectors',
+  'strata_business_triggers',
+  'strata_business_actions',
+  'strata_workspace_settings',
 ];
 
 // Estado {orgs:{[orgId]:{agentTypes,userPermissions,apiKeys,audit,
-// apiLogs,automationRules}}} -> {tabela: [linhas]}.
+// apiLogs,automationRules,connectors,triggers,businessActions,
+// workspaceSettings}}} -> {tabela: [linhas]}.
+// Coleções novas do backend (triggerEvents, executorRuns,
+// connectorChannels, executorConfig, toolSettings, missionConcurrency)
+// ainda NÃO têm tabela no SQL v6: ficam só no espelho até ganharem
+// tabela própria — o mapeamento não finge o que o SQL não tem.
 export function stateToRows(data) {
   const rows = Object.fromEntries(STATE_TABLES.map((t) => [t, []]));
   for (const [orgId, org] of Object.entries(data?.orgs || {})) {
@@ -62,6 +73,35 @@ export function stateToRows(data) {
         organization_id: orgId, rules: org.automationRules,
       });
     }
+    for (const connector of org.connectors || []) {
+      rows.strata_business_connectors.push({
+        organization_id: orgId, id: connector.id,
+        type: connector.type || null, enabled: connector.enabled === true,
+        record: connector, updated_at: connector.updatedAt || null,
+      });
+    }
+    for (const trigger of org.triggers || []) {
+      rows.strata_business_triggers.push({
+        organization_id: orgId, id: trigger.id,
+        type: trigger.type || null,
+        connector_id: trigger.connectorId || null,
+        enabled: trigger.enabled === true,
+        record: trigger, updated_at: trigger.updatedAt || null,
+      });
+    }
+    for (const action of org.businessActions || []) {
+      rows.strata_business_actions.push({
+        organization_id: orgId, id: action.id,
+        type: action.type || null, status: action.status || null,
+        connector_id: action.connectorId || null,
+        proposed_at: action.proposedAt || null, record: action,
+      });
+    }
+    if (org.workspaceSettings) {
+      rows.strata_workspace_settings.push({
+        organization_id: orgId, settings: org.workspaceSettings,
+      });
+    }
   }
   return rows;
 }
@@ -75,6 +115,8 @@ export function rowsToState(rows) {
       data.orgs[orgId] = {
         agentTypes: [], userPermissions: {}, apiKeys: [],
         audit: [], apiLogs: [], automationRules: null,
+        connectors: [], triggers: [], businessActions: [],
+        workspaceSettings: null,
       };
     }
     return data.orgs[orgId];
@@ -90,9 +132,19 @@ export function rowsToState(rows) {
   for (const row of rows.strata_automation_rules || []) {
     org(row.organization_id).automationRules = row.rules;
   }
+  for (const row of rows.strata_business_connectors || []) org(row.organization_id).connectors.push(row.record);
+  for (const row of rows.strata_business_triggers || []) org(row.organization_id).triggers.push(row.record);
+  for (const row of rows.strata_business_actions || []) org(row.organization_id).businessActions.push(row.record);
+  for (const row of rows.strata_workspace_settings || []) {
+    org(row.organization_id).workspaceSettings = row.settings;
+  }
+  const byProposedRecent = (a, b) =>
+    String(b.proposedAt || '').localeCompare(String(a.proposedAt || ''));
   for (const o of Object.values(data.orgs)) {
     o.audit.sort(byRecent);
     o.apiLogs.sort(byRecent);
+    // Ações de negócio: mais recente primeiro, como o estado mantém.
+    o.businessActions.sort(byProposedRecent);
   }
   return data;
 }
